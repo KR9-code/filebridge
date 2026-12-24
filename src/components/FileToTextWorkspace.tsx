@@ -13,7 +13,12 @@ import {
 } from '../core/types';
 import { copyBlobToClipboard, copyTextToClipboard } from '../services/clipboardService';
 import { revokeAllObjectUrls, triggerBlobDownload } from '../services/downloadManager';
-import { validateFileForEncode } from '../services/fileValidator';
+import { validateFileForEncode, validateFolderForEncode } from '../services/fileValidator';
+import {
+  collectDroppedSelection,
+  collectFolderFromFileList,
+  type SelectedFolderBundle,
+} from '../services/folderService';
 import { codecClient } from '../services/workerClient';
 import type { ToastTone } from '../hooks/useToast';
 import { FileInfoCard } from './FileInfoCard';
@@ -26,6 +31,8 @@ import {
   DownloadIcon,
   EyeIcon,
   EyeOffIcon,
+  FileIcon,
+  FolderIcon,
   InfoIcon,
   LockIcon,
   TrashIcon,
@@ -38,10 +45,15 @@ interface FileToTextWorkspaceProps {
   onToast: (tone: ToastTone, message: string) => void;
 }
 
+const FOLDER_PREVIEW_LIMIT = 50;
+
 export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [selectedFolder, setSelectedFolder] = useState<SelectedFolderBundle | null>(null);
+  const [folderPreviewExpanded, setFolderPreviewExpanded] = useState(false);
   const [fileWarning, setFileWarning] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -68,6 +80,11 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    const input = folderInputRef.current;
+    if (input) {
+      input.setAttribute('webkitdirectory', '');
+      input.setAttribute('directory', '');
+    }
     return () => {
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
@@ -86,17 +103,46 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
     if (!validation.valid && validation.error) {
       setError(validation.error.message);
       setSelectedFile(null);
+      setSelectedFolder(null);
       setFileWarning(null);
       setResult(null);
       onToast('error', validation.error.message);
       return;
     }
 
+    setSelectedFolder(null);
+    setFolderPreviewExpanded(false);
     setSelectedFile(file);
     setFileWarning(validation.warning ?? null);
     setError(null);
     setResult(null);
     onToast('info', `Selected "${file.name}" (${formatBytes(file.size)}).`);
+  };
+
+  const handleSelectedFolder = (folder: SelectedFolderBundle | null | undefined) => {
+    if (!folder) return;
+
+    const validation = validateFolderForEncode(folder);
+    if (!validation.valid && validation.error) {
+      setError(validation.error.message);
+      setSelectedFolder(null);
+      setSelectedFile(null);
+      setFileWarning(null);
+      setResult(null);
+      onToast('error', validation.error.message);
+      return;
+    }
+
+    setSelectedFile(null);
+    setSelectedFolder(folder);
+    setFolderPreviewExpanded(false);
+    setFileWarning(validation.warning ?? null);
+    setError(null);
+    setResult(null);
+    onToast(
+      'info',
+      `Selected folder "${folder.folderName}" (${folder.fileCount} file${folder.fileCount === 1 ? '' : 's'}, ${formatBytes(folder.totalBytes)}).`,
+    );
   };
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -106,18 +152,45 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
     e.target.value = '';
   };
 
+  const handleFolderInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (files && files.length > 0) {
+      const folder = collectFolderFromFileList(files);
+      handleSelectedFolder(folder);
+    }
+    e.target.value = '';
+  };
+
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
     setIsDragging(false);
-    const file = e.dataTransfer.files?.[0];
-    handleSelectedFile(file);
+
+    void collectDroppedSelection(e.dataTransfer).then(
+      (selection) => {
+        if (selection.kind === 'single-file') {
+          handleSelectedFile(selection.file);
+        } else if (selection.kind === 'folder') {
+          handleSelectedFolder(selection.folder);
+        }
+      },
+      (err) => {
+        const message =
+          err instanceof FileBridgeError
+            ? err.message
+            : 'Unable to read the dropped file or folder.';
+        setError(message);
+        onToast('error', message);
+      },
+    );
   };
 
+  const hasSelection = selectedFile !== null || selectedFolder !== null;
+
   const handleConvert = async () => {
-    if (!selectedFile) {
-      setError('Select or drop a file first.');
-      onToast('warning', 'Select a file to convert.');
+    if (!selectedFile && !selectedFolder) {
+      setError('Select or drop a file or folder first.');
+      onToast('warning', 'Select a file or folder to convert.');
       return;
     }
 
@@ -145,30 +218,49 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
     setError(null);
     setResult(null);
     setIsProcessing(true);
+    const totalInputBytes = selectedFolder ? selectedFolder.totalBytes : selectedFile!.size;
     setProgress({
-      phase: outputFormat === 'encrypted' ? 'deriving-key' : 'reading',
+      phase: selectedFolder
+        ? 'archiving'
+        : outputFormat === 'encrypted'
+          ? 'deriving-key'
+          : 'reading',
       processedBytes: 0,
-      totalBytes: selectedFile.size,
+      totalBytes: totalInputBytes,
       percent: 0,
-      message:
-        outputFormat === 'encrypted'
+      message: selectedFolder
+        ? `Preparing folder "${selectedFolder.folderName}"…`
+        : outputFormat === 'encrypted'
           ? 'Preparing password-based encryption…'
           : 'Starting local conversion…',
     });
 
     try {
       const encodeResult = await codecClient.encode(
-        {
-          file: selectedFile,
-          filename: selectedFile.name,
-          mimeType: selectedFile.type || 'application/octet-stream',
-          outputFormat,
-          useXor: outputFormat !== 'encrypted' && useXor,
-          xorKey: outputFormat !== 'encrypted' && useXor ? xorKey : undefined,
-          lineWrap,
-          password: outputFormat === 'encrypted' ? password : undefined,
-          kdfProfile: outputFormat === 'encrypted' ? kdfProfile : undefined,
-        },
+        selectedFolder
+          ? {
+              file: new Blob([]),
+              filename: selectedFolder.folderName,
+              mimeType: 'application/zip',
+              folderEntries: selectedFolder.entries,
+              outputFormat,
+              useXor: outputFormat !== 'encrypted' && useXor,
+              xorKey: outputFormat !== 'encrypted' && useXor ? xorKey : undefined,
+              lineWrap,
+              password: outputFormat === 'encrypted' ? password : undefined,
+              kdfProfile: outputFormat === 'encrypted' ? kdfProfile : undefined,
+            }
+          : {
+              file: selectedFile!,
+              filename: selectedFile!.name,
+              mimeType: selectedFile!.type || 'application/octet-stream',
+              outputFormat,
+              useXor: outputFormat !== 'encrypted' && useXor,
+              xorKey: outputFormat !== 'encrypted' && useXor ? xorKey : undefined,
+              lineWrap,
+              password: outputFormat === 'encrypted' ? password : undefined,
+              kdfProfile: outputFormat === 'encrypted' ? kdfProfile : undefined,
+            },
         (update) => setProgress(update),
       );
 
@@ -253,6 +345,8 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
     }
     revokeAllObjectUrls();
     setSelectedFile(null);
+    setSelectedFolder(null);
+    setFolderPreviewExpanded(false);
     setFileWarning(null);
     setResult(null);
     setError(null);
@@ -264,10 +358,22 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
+    if (folderInputRef.current) {
+      folderInputRef.current.value = '';
+    }
   };
 
   const selectedExtension = selectedFile ? extractExtension(selectedFile.name) : '';
   const selectedMime = selectedFile ? selectedFile.type || 'application/octet-stream' : '';
+  const folderItemSummary = selectedFolder
+    ? `${formatNumber(selectedFolder.fileCount)} file${selectedFolder.fileCount === 1 ? '' : 's'}${
+        selectedFolder.directoryCount > 0
+          ? `, ${formatNumber(selectedFolder.directoryCount)} empty folder${
+              selectedFolder.directoryCount === 1 ? '' : 's'
+            }`
+          : ''
+      }`
+    : '';
   const activeEncodingLabel =
     outputFormat === 'encrypted'
       ? 'FILEBRIDGE/ENC/1 (AES-256-GCM)'
@@ -292,12 +398,12 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
     <div className="panel-card" role="tabpanel" id="panel-encode" aria-labelledby="tab-encode">
       <div className="section-header">
         <div>
-          <h2 className="section-title">Convert File to Text</h2>
+          <h2 className="section-title">Convert File or Folder to Text</h2>
           <p className="section-subtitle">
-            Turn any binary file into portable Base64 text or a self-describing FileBridge package.
+            Turn any binary file or nested folder into portable Base64 text or a self-describing FileBridge package.
           </p>
         </div>
-        {(selectedFile || result) && (
+        {(hasSelection || result) && (
           <button type="button" className="btn btn--ghost btn--sm" onClick={handleClear}>
             <TrashIcon size={14} />
             <span>Clear</span>
@@ -305,7 +411,7 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
         )}
       </div>
 
-      {/* Dropzone / File Picker */}
+      {/* Hidden File & Folder Pickers */}
       <input
         ref={fileInputRef}
         type="file"
@@ -314,17 +420,21 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
         data-testid="encode-file-input"
         onChange={handleFileInputChange}
       />
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        className="sr-only"
+        aria-label="Choose a folder to encode"
+        data-testid="encode-folder-input"
+        onChange={handleFolderInputChange}
+      />
 
       <div
-        role="button"
-        tabIndex={0}
-        className={`dropzone ${isDragging ? 'dropzone--dragging' : ''} ${selectedFile ? 'dropzone--compact' : ''}`}
-        onClick={() => fileInputRef.current?.click()}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            fileInputRef.current?.click();
-          }
+        className={`dropzone ${isDragging ? 'dropzone--dragging' : ''} ${hasSelection ? 'dropzone--compact' : ''}`}
+        onClick={(e) => {
+          if ((e.target as HTMLElement).closest('button')) return;
+          fileInputRef.current?.click();
         }}
         onDragOver={(e) => {
           e.preventDefault();
@@ -334,22 +444,49 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
         onDrop={handleDrop}
       >
         <div className="dropzone-icon">
-          <UploadIcon size={20} />
+          {selectedFolder ? <FolderIcon size={20} /> : <UploadIcon size={20} />}
         </div>
-        <div style={{ flex: selectedFile ? 1 : undefined, minWidth: 0 }}>
+        <div style={{ flex: hasSelection ? 1 : undefined, minWidth: 0 }}>
           <p className="dropzone-title">
-            {selectedFile ? 'Drop another file or click to replace' : 'Drop any file here, or click to browse'}
+            {selectedFolder
+              ? 'Drop another file or folder to replace'
+              : selectedFile
+                ? 'Drop another file or folder to replace'
+                : 'Drop any file or folder here'}
           </p>
           <p className="dropzone-hint">
-            PDF, images, video, audio, ZIP, executables, documents, zero-byte or unknown files — max 100 MB.
+            Any single file, nested folder (auto-packed as .zip), zero-byte or unknown binaries — max 100 MB.
           </p>
         </div>
-        {selectedFile && (
-          <span className="btn btn--secondary btn--sm">Browse…</span>
-        )}
+        <div className="dropzone-actions">
+          <button
+            type="button"
+            className="btn btn--secondary btn--sm"
+            onClick={(e) => {
+              e.stopPropagation();
+              fileInputRef.current?.click();
+            }}
+            data-testid="choose-file-btn"
+          >
+            <FileIcon size={14} />
+            <span>Choose File</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn--secondary btn--sm"
+            onClick={(e) => {
+              e.stopPropagation();
+              folderInputRef.current?.click();
+            }}
+            data-testid="choose-folder-btn"
+          >
+            <FolderIcon size={14} />
+            <span>Choose Folder</span>
+          </button>
+        </div>
       </div>
 
-      {/* Selected file metadata */}
+      {/* Selected file or folder metadata */}
       {selectedFile && (
         <FileInfoCard
           filename={selectedFile.name}
@@ -358,6 +495,63 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
           sizeBytes={selectedFile.size}
           encodingLabel={activeEncodingLabel}
         />
+      )}
+
+      {selectedFolder && (
+        <>
+          <FileInfoCard
+            isFolder
+            filename={selectedFolder.archiveFilename}
+            extension=".zip"
+            mimeType="application/zip"
+            sizeBytes={selectedFolder.totalBytes}
+            itemSummary={folderItemSummary}
+            encodingLabel={activeEncodingLabel}
+          />
+          <div className="folder-tree-card" data-testid="folder-preview-list">
+            <div className="folder-tree-header">
+              <span className="folder-tree-title">
+                <FolderIcon size={15} />
+                <span>Folder Contents ({folderItemSummary})</span>
+              </span>
+              {selectedFolder.entries.length > FOLDER_PREVIEW_LIMIT && (
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--sm"
+                  onClick={() => setFolderPreviewExpanded((prev) => !prev)}
+                >
+                  {folderPreviewExpanded
+                    ? 'Show fewer'
+                    : `Show all (${selectedFolder.entries.length})`}
+                </button>
+              )}
+            </div>
+            <ul className="folder-tree-list">
+              {(folderPreviewExpanded
+                ? selectedFolder.entries
+                : selectedFolder.entries.slice(0, FOLDER_PREVIEW_LIMIT)
+              ).map((entry, idx) => (
+                <li key={`${entry.relativePath}-${idx}`} className="folder-tree-row">
+                  <span className="folder-tree-path" title={entry.relativePath}>
+                    {entry.isDirectory ? <FolderIcon size={13} /> : <FileIcon size={13} />}
+                    <span>
+                      {entry.relativePath}
+                      {entry.isDirectory ? '/' : ''}
+                    </span>
+                  </span>
+                  <span className="folder-tree-meta">
+                    {entry.isDirectory ? 'Empty folder' : formatBytes(entry.file?.size ?? 0)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+            {!folderPreviewExpanded && selectedFolder.entries.length > FOLDER_PREVIEW_LIMIT && (
+              <div className="field-hint">
+                + {formatNumber(selectedFolder.entries.length - FOLDER_PREVIEW_LIMIT)} more items included in archive.
+              </div>
+            )}
+          </div>
+        </>
       )}
 
       {fileWarning && (
@@ -676,7 +870,7 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
         <button
           type="button"
           className="btn btn--primary"
-          disabled={!selectedFile || isProcessing}
+          disabled={!hasSelection || isProcessing}
           onClick={() => void handleConvert()}
         >
           <span>
@@ -684,17 +878,21 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
               ? outputFormat === 'encrypted'
                 ? 'Encrypting…'
                 : 'Converting…'
-              : outputFormat === 'encrypted'
-                ? 'Encrypt & Convert to Text'
-                : 'Convert to Text'}
+              : selectedFolder
+                ? outputFormat === 'encrypted'
+                  ? 'Encrypt Folder to Text'
+                  : 'Convert Folder to Text'
+                : outputFormat === 'encrypted'
+                  ? 'Encrypt & Convert to Text'
+                  : 'Convert to Text'}
           </span>
           <ArrowRightIcon size={16} />
         </button>
 
-        {selectedFile && !isProcessing && (
+        {hasSelection && !isProcessing && (
           <button type="button" className="btn btn--secondary" onClick={handleClear}>
             <TrashIcon size={15} />
-            <span>Clear File</span>
+            <span>{selectedFolder ? 'Clear Folder' : 'Clear File'}</span>
           </button>
         )}
       </div>
@@ -721,8 +919,9 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
                 {formatDuration(result.durationMs)})
               </div>
               <div>
-                Original: {formatBytes(result.originalSizeBytes)} → Text output:{' '}
-                {formatBytes(result.outputSizeBytes)}
+                {result.isFolderArchive && typeof result.folderRawSizeBytes === 'number'
+                  ? `Folder (${formatNumber(result.folderFileCount ?? 0)} file${result.folderFileCount === 1 ? '' : 's'}): ${formatBytes(result.folderRawSizeBytes)} → Archive: ${formatBytes(result.originalSizeBytes)} → Text: ${formatBytes(result.outputSizeBytes)}`
+                  : `Original: ${formatBytes(result.originalSizeBytes)} → Text output: ${formatBytes(result.outputSizeBytes)}`}
                 {result.kdfSummary ? ` · ${result.kdfSummary}` : ''}
                 {result.totalChunks ? ` · ${result.totalChunks} auth chunk(s)` : ''}
                 {' · '}SHA-256:{' '}

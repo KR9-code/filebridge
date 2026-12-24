@@ -231,4 +231,69 @@ describe('FileBridge UI integration & privacy guarantees', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(beaconSpy).not.toHaveBeenCalled();
   });
+
+  it('packs and encrypts a nested folder, hides paths, and previews contents after decryption', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const f1 = new File([new TextEncoder().encode('Hello from nested folder!')], 'readme.txt', {
+      type: 'text/plain',
+    });
+    Object.defineProperty(f1, 'webkitRelativePath', {
+      value: 'MyProject/docs/readme.txt',
+      configurable: true,
+    });
+    const f2 = new File([new Uint8Array([0x50, 0x4b, 0x00, 0xff, 0x42])], 'data.bin', {
+      type: 'application/octet-stream',
+    });
+    Object.defineProperty(f2, 'webkitRelativePath', {
+      value: 'MyProject/assets/data.bin',
+      configurable: true,
+    });
+
+    const folderInput = screen.getByTestId('encode-folder-input');
+    await user.upload(folderInput, [f1, f2]);
+
+    expect(screen.getByTestId('file-info-card')).toHaveTextContent('MyProject.zip');
+    expect(screen.getByTestId('folder-preview-list')).toHaveTextContent('MyProject/docs/readme.txt');
+    expect(screen.getByTestId('folder-preview-list')).toHaveTextContent('MyProject/assets/data.bin');
+
+    // Encrypt folder as FILEBRIDGE/ENC/1
+    await user.click(screen.getByRole('radio', { name: /Encrypted Package/i }));
+    await user.click(screen.getByRole('button', { name: /Advanced Settings/i }));
+    await user.selectOptions(screen.getByTestId('kdf-profile-select'), 'argon2id-low-memory');
+
+    await user.type(screen.getByTestId('encode-password-input'), 'FolderSecret-2026!');
+    await user.type(screen.getByTestId('encode-confirm-password-input'), 'FolderSecret-2026!');
+    await user.click(screen.getByRole('button', { name: /Encrypt Folder to Text/i }));
+
+    const outputArea = await screen.findByTestId('encode-output-textarea');
+    const encText = (outputArea as HTMLTextAreaElement).value;
+    expect(encText).toContain('FILEBRIDGE/ENC/1');
+    expect(encText).not.toContain('MyProject');
+    expect(encText).not.toContain('readme.txt');
+    expect(encText).not.toContain('data.bin');
+
+    // Switch to decode workspace and decrypt
+    await user.click(screen.getByRole('tab', { name: /Text.*File/i }));
+    const decodeInput = screen.getByTestId('decode-input-textarea');
+    await user.click(decodeInput);
+    await user.paste(encText);
+
+    await user.type(screen.getByTestId('decode-password-input'), 'FolderSecret-2026!');
+    await user.click(screen.getByRole('button', { name: /Decrypt & Reconstruct File/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('integrity-verified')).toBeInTheDocument();
+    });
+
+    const folderContents = await screen.findByTestId('decoded-folder-contents');
+    expect(folderContents).toHaveTextContent('MyProject/docs/readme.txt');
+    expect(folderContents).toHaveTextContent('MyProject/assets/data.bin');
+    expect(screen.getByTestId('download-reconstructed-btn')).toHaveTextContent('MyProject.zip');
+
+    // Zero network requests during entire folder encryption + decryption flow
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(beaconSpy).not.toHaveBeenCalled();
+  });
 });

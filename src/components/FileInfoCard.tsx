@@ -1,5 +1,5 @@
 import { formatBytes, formatNumber } from '../core/format';
-import { CheckIcon, CopyIcon, FileIcon } from './Icons';
+import { CheckIcon, CopyIcon, FileIcon, FolderIcon } from './Icons';
 
 interface FileInfoCardProps {
   filename: string;
@@ -12,6 +12,8 @@ interface FileInfoCardProps {
   onCopyHash?: () => void;
   hashCopied?: boolean;
   action?: React.ReactNode;
+  isFolder?: boolean;
+  itemSummary?: string;
 }
 
 export function FileInfoCard({
@@ -25,19 +27,22 @@ export function FileInfoCard({
   onCopyHash,
   hashCopied = false,
   action,
+  isFolder = false,
+  itemSummary,
 }: FileInfoCardProps) {
   return (
     <div className="file-card" data-testid="file-info-card">
       <div className="file-card-top">
         <div className="file-card-title-group">
           <div className="file-badge-icon">
-            <FileIcon size={18} />
+            {isFolder ? <FolderIcon size={18} /> : <FileIcon size={18} />}
           </div>
           <div style={{ minWidth: 0 }}>
             <div className="file-name" title={filename}>
               {filename}
             </div>
             <div className="field-hint">
+              {itemSummary ? `${itemSummary} · ` : ''}
               {formatBytes(sizeBytes)} ({formatNumber(sizeBytes)} bytes)
             </div>
           </div>

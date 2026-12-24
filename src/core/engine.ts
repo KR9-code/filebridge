@@ -43,9 +43,11 @@ import {
   isValidSha256Hex,
   normalizeSha256Input,
   sanitizeFilename,
+  sanitizeFolderName,
   sanitizeMimeType,
   suggestExtensionFromMime,
 } from './sanitize';
+import { createZipArchive } from './zipArchive';
 import {
   DECODE_CHUNK_BYTES,
   ENCODE_CHUNK_BYTES,
@@ -678,18 +680,81 @@ async function readBlobChunk(blob: Blob, start: number, end: number): Promise<Ui
 }
 
 /**
- * Streams a file into either Raw Base64 or a FileBridge/1 Package Blob,
- * calculating SHA-256 of the original bytes incrementally and applying
- * optional repeating-key UTF-8 XOR without copying the entire file into RAM.
+ * Streams a file (or packs `folderEntries` into a standard UTF-8 ZIP archive first)
+ * into Raw Base64, FILEBRIDGE/1 Package, or FILEBRIDGE/ENC/1 Encrypted Package.
  */
 export async function encodeFileEngine(
   options: EncodeOptions,
   callbacks: EngineCallbacks = {},
 ): Promise<EncodeResult> {
+  if (options.folderEntries && options.folderEntries.length > 0) {
+    const startTime = performance.now();
+    const { onProgress, isCancelled } = callbacks;
+    const folderName = sanitizeFolderName(options.filename, 'folder');
+
+    onProgress?.(
+      makeProgress(
+        'archiving',
+        0,
+        0,
+        `Packing folder "${folderName}" into a portable .zip archive…`,
+      ),
+    );
+
+    const archive = await createZipArchive(options.folderEntries, {
+      compress: true,
+      isCancelled,
+      onProgress: (processedBytes, totalBytes, completedCount, totalEntries) => {
+        onProgress?.(
+          makeProgress(
+            'archiving',
+            processedBytes,
+            totalBytes,
+            `Packing folder (${completedCount}/${totalEntries} item${totalEntries === 1 ? '' : 's'})…`,
+          ),
+        );
+      },
+    });
+
+    const effectiveOptions: EncodeOptions = {
+      ...options,
+      file: archive.blob,
+      filename: `${folderName}.zip`,
+      mimeType: 'application/zip',
+      folderEntries: undefined,
+    };
+
+    const result =
+      effectiveOptions.outputFormat === 'encrypted'
+        ? await encodeEncryptedPackageEngine(effectiveOptions, callbacks)
+        : await encodeStandardOrXorEngine(effectiveOptions, callbacks);
+
+    return {
+      ...result,
+      durationMs: performance.now() - startTime,
+      isFolderArchive: true,
+      folderFileCount: archive.fileCount,
+      folderDirectoryCount: archive.directoryCount,
+      folderRawSizeBytes: archive.rawTotalBytes,
+    };
+  }
+
   if (options.outputFormat === 'encrypted') {
     return encodeEncryptedPackageEngine(options, callbacks);
   }
 
+  return encodeStandardOrXorEngine(options, callbacks);
+}
+
+/**
+ * Streams a file into either Raw Base64 or a FileBridge/1 Package Blob,
+ * calculating SHA-256 of the original bytes incrementally and applying
+ * optional repeating-key UTF-8 XOR without copying the entire file into RAM.
+ */
+async function encodeStandardOrXorEngine(
+  options: EncodeOptions,
+  callbacks: EngineCallbacks = {},
+): Promise<EncodeResult> {
   const startTime = performance.now();
   const {
     file,

@@ -1,5 +1,8 @@
 export const MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024; // 100 MiB binary file limit
 export const MAX_ENCODED_INPUT_BYTES = 150 * 1024 * 1024; // 150 MiB encoded text limit
+export const MAX_FOLDER_FILES = 2_000; // Max files packed into a single folder archive
+export const MAX_ZIP_INSPECT_ENTRIES = 5_000; // Max Central Directory entries inspected
+export const MAX_ZIP_UNCOMPRESSED_BYTES = MAX_FILE_SIZE_BYTES; // Zip-bomb safety cap
 export const LARGE_FILE_WARNING_BYTES = 25 * 1024 * 1024; // 25 MiB soft warning threshold
 export const TEXT_PREVIEW_LIMIT_CHARS = 200_000; // 200K chars preview cap in editor
 export const TEXT_INPUT_PREVIEW_LIMIT_BYTES = 256 * 1024; // 256 KiB preview cap for loaded .txt files
@@ -129,9 +132,17 @@ export interface FileBridgePackageMetadataV1 {
   createdAt?: string;
 }
 
+export interface FolderEntryInput {
+  relativePath: string;
+  file?: Blob;
+  isDirectory?: boolean;
+  lastModified?: number;
+}
+
 export interface ProgressUpdate {
   phase:
     | 'reading'
+    | 'archiving'
     | 'deriving-key'
     | 'encoding'
     | 'encrypting'
@@ -157,6 +168,8 @@ export interface EncodeOptions {
   kdfProfile?: KdfProfileId;
   /** Optional explicit KDF parameter overrides (validated strictly against safe bounds). */
   customKdfParams?: Partial<Argon2idParams | Pbkdf2Params>;
+  /** When provided, packs these folder entries into a standard UTF-8 ZIP archive before encoding. */
+  folderEntries?: FolderEntryInput[];
 }
 
 export interface EncodeResult {
@@ -178,6 +191,10 @@ export interface EncodeResult {
   isEncrypted?: boolean;
   kdfSummary?: string;
   totalChunks?: number;
+  isFolderArchive?: boolean;
+  folderFileCount?: number;
+  folderDirectoryCount?: number;
+  folderRawSizeBytes?: number;
 }
 
 export interface DecodeOptions {

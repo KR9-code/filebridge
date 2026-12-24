@@ -248,3 +248,11 @@ export function UnlockIcon({ size = 16, className }: IconProps) {
     </svg>
   );
 }
+
+export function FolderIcon({ size = 18, className }: IconProps) {
+  return (
+    <svg {...baseProps(size, className)}>
+      <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+    </svg>
+  );
+}

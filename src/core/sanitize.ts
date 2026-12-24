@@ -8,6 +8,8 @@ const UNSAFE_CHARS_REGEX =
 const ILLEGAL_FILENAME_CHARS_REGEX = /[<>:"/\\|?*]/g;
 
 const MAX_FILENAME_LENGTH = 200;
+const MAX_RELATIVE_PATH_LENGTH = 512;
+const MAX_RELATIVE_PATH_DEPTH = 32;
 
 const MIME_REGEX = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i;
 
@@ -98,6 +100,85 @@ export function sanitizeFilename(raw: unknown, fallback = 'reconstructed-file.bi
   }
 
   return cleaned || fallback;
+}
+
+/**
+ * Safely sanitizes an untrusted relative folder path (from ZIP archives or folder uploads).
+ * - Rejects excessive depth (> 32 segments), empty paths, and paths > 512 chars.
+ * - Normalizes Unicode NFC, strips control/bidi characters, replaces `\` with `/`.
+ * - Strips Windows drive prefixes (e.g. `C:`) and traversal segments (`.` / `..`).
+ * - Sanitizes each path segment with `sanitizeFilename` (guards Windows reserved names).
+ * Returns `null` when nothing safe remains or the path exceeds structural bounds.
+ */
+export function sanitizeRelativePath(
+  raw: unknown,
+): { safePath: string; wasSanitized: boolean } | null {
+  if (typeof raw !== 'string') return null;
+
+  let wasSanitized = false;
+  let normalized = raw.normalize('NFC');
+
+  const withoutUnsafe = normalized.replace(UNSAFE_CHARS_REGEX, '');
+  if (withoutUnsafe !== normalized) {
+    wasSanitized = true;
+    normalized = withoutUnsafe;
+  }
+
+  if (normalized.includes('\\')) {
+    wasSanitized = true;
+    normalized = normalized.replace(/\\/g, '/');
+  }
+
+  if (/^[a-zA-Z]:/.test(normalized)) {
+    wasSanitized = true;
+    normalized = normalized.replace(/^[a-zA-Z]:/, '');
+  }
+
+  if (normalized.startsWith('/')) {
+    wasSanitized = true;
+  }
+
+  const rawParts = normalized.split('/');
+  const safeSegments: string[] = [];
+
+  for (const part of rawParts) {
+    if (part === '') {
+      continue;
+    }
+    if (part === '.' || part === '..') {
+      wasSanitized = true;
+      continue;
+    }
+    const cleanSeg = sanitizeFilename(part, '');
+    if (!cleanSeg) {
+      wasSanitized = true;
+      continue;
+    }
+    if (cleanSeg !== part.normalize('NFC')) {
+      wasSanitized = true;
+    }
+    safeSegments.push(cleanSeg);
+  }
+
+  if (safeSegments.length === 0 || safeSegments.length > MAX_RELATIVE_PATH_DEPTH) {
+    return null;
+  }
+
+  const safePath = safeSegments.join('/');
+  if (safePath.length > MAX_RELATIVE_PATH_LENGTH) {
+    return null;
+  }
+
+  return { safePath, wasSanitized };
+}
+
+/**
+ * Sanitizes a folder name used as the root archive filename (without `.zip.zip`).
+ */
+export function sanitizeFolderName(raw: unknown, fallback = 'folder'): string {
+  const cleaned = sanitizeFilename(raw, fallback);
+  const stripped = cleaned.replace(/\.zip$/i, '').replace(/[\s.]+$/, '').trim();
+  return stripped || fallback;
 }
 
 /**

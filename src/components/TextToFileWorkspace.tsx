@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { detectInputFormat } from '../core/detect';
 import { formatBytes, formatDuration, formatNumber } from '../core/format';
-import { extractExtension } from '../core/sanitize';
+import { extractExtension, sanitizeFilename } from '../core/sanitize';
 import {
   FileBridgeError,
   MAX_ENCODED_INPUT_BYTES,
@@ -9,9 +9,17 @@ import {
   type DecodeResult,
   type ProgressUpdate,
 } from '../core/types';
+import {
+  extractZipEntry,
+  inspectZipArchive,
+  isZipMagicBytes,
+  type ZipArchiveInspection,
+  type ZipEntryInfo,
+} from '../core/zipArchive';
 import { copyTextToClipboard } from '../services/clipboardService';
 import { revokeAllObjectUrls, triggerBlobDownload } from '../services/downloadManager';
 import { validateTextFileForDecode } from '../services/fileValidator';
+import { extractZipToDirectory, hasDirectoryPickerSupport } from '../services/folderService';
 import { codecClient } from '../services/workerClient';
 import type { ToastTone } from '../hooks/useToast';
 import { FileInfoCard } from './FileInfoCard';
@@ -23,7 +31,9 @@ import {
   DownloadIcon,
   EyeIcon,
   EyeOffIcon,
+  FileIcon,
   FileTextIcon,
+  FolderIcon,
   InfoIcon,
   KeyIcon,
   LockIcon,
@@ -32,6 +42,8 @@ import {
   XCircleIcon,
 } from './Icons';
 import { ProgressBanner } from './ProgressBanner';
+
+const ZIP_PREVIEW_LIMIT = 50;
 
 interface TextToFileWorkspaceProps {
   onToast: (tone: ToastTone, message: string) => void;
@@ -59,6 +71,9 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
   const [progress, setProgress] = useState<ProgressUpdate | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<DecodeResult | null>(null);
+  const [zipInspection, setZipInspection] = useState<ZipArchiveInspection | null>(null);
+  const [showAllZipEntries, setShowAllZipEntries] = useState(false);
+  const [isExtractingFolder, setIsExtractingFolder] = useState(false);
   const [copiedHash, setCopiedHash] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -67,6 +82,38 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, []);
+
+  // Safely inspect reconstructed ZIP archives ONLY after authentication & SHA-256 verification succeed
+  useEffect(() => {
+    let cancelled = false;
+    setZipInspection(null);
+    setShowAllZipEntries(false);
+
+    if (!result || !result.blob || result.integrityStatus === 'failed') {
+      return;
+    }
+
+    const blob = result.blob;
+    if (blob.size < 4) return;
+
+    void (async () => {
+      try {
+        const header = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+        if (cancelled || !isZipMagicBytes(header)) return;
+
+        const inspection = await inspectZipArchive(blob);
+        if (!cancelled && inspection.isValidZip) {
+          setZipInspection(inspection);
+        }
+      } catch {
+        // Leave as a regular downloadable file if inspection fails
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [result]);
 
   // Detect format rapidly from header sample (never scans entire huge file)
   const detection = useMemo(() => {
@@ -242,6 +289,43 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
     }
   };
 
+  const handleDownloadSingleZipEntry = async (entry: ZipEntryInfo) => {
+    if (!result || !result.blob || result.integrityStatus === 'failed') return;
+    try {
+      const bytes = await extractZipEntry(result.blob, entry);
+      const baseName = sanitizeFilename(entry.safePath.split('/').pop() ?? entry.safePath, 'file.bin');
+      const entryBlob = new Blob([bytes as BlobPart], { type: 'application/octet-stream' });
+      const savedName = triggerBlobDownload(entryBlob, baseName);
+      onToast('success', `Download started: ${savedName}`);
+    } catch (err) {
+      const message =
+        err instanceof FileBridgeError ? err.message : `Failed to extract "${entry.safePath}".`;
+      onToast('error', message);
+    }
+  };
+
+  const handleExtractFolder = async () => {
+    if (!result || !result.blob || !zipInspection || result.integrityStatus === 'failed') return;
+    setIsExtractingFolder(true);
+    try {
+      const outcome = await extractZipToDirectory(result.blob, zipInspection);
+      if (outcome.cancelled) {
+        onToast('info', 'Folder extraction cancelled.');
+      } else {
+        onToast(
+          'success',
+          `Extracted ${outcome.extractedFiles} file${outcome.extractedFiles === 1 ? '' : 's'} into your chosen folder.`,
+        );
+      }
+    } catch (err) {
+      const message =
+        err instanceof FileBridgeError ? err.message : 'Folder extraction failed.';
+      onToast('error', message);
+    } finally {
+      setIsExtractingFolder(false);
+    }
+  };
+
   const handleCopyHash = async () => {
     if (!result) return;
     try {
@@ -276,6 +360,9 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
     setExpectedSha256('');
     setError(null);
     setResult(null);
+    setZipInspection(null);
+    setShowAllZipEntries(false);
+    setIsExtractingFolder(false);
     setProgress(null);
     if (txtInputRef.current) {
       txtInputRef.current.value = '';
@@ -732,6 +819,98 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
             hashCopied={copiedHash}
           />
 
+          {zipInspection && zipInspection.isValidZip && zipInspection.entries.length > 0 && (
+            <div className="folder-tree-card" data-testid="decoded-folder-contents">
+              <div className="folder-tree-header">
+                <span className="folder-tree-title">
+                  <FolderIcon size={15} />
+                  <span>
+                    Archive / Folder Contents ({formatNumber(zipInspection.fileCount)} file
+                    {zipInspection.fileCount === 1 ? '' : 's'}
+                    {zipInspection.directoryCount > 0
+                      ? `, ${formatNumber(zipInspection.directoryCount)} folder${
+                          zipInspection.directoryCount === 1 ? '' : 's'
+                        }`
+                      : ''}
+                    {' · '}
+                    {formatBytes(zipInspection.totalUncompressedBytes)} uncompressed)
+                  </span>
+                </span>
+                {zipInspection.entries.length > ZIP_PREVIEW_LIMIT && (
+                  <button
+                    type="button"
+                    className="btn btn--ghost btn--sm"
+                    onClick={() => setShowAllZipEntries((prev) => !prev)}
+                  >
+                    {showAllZipEntries
+                      ? 'Show fewer'
+                      : `Show all (${zipInspection.entries.length})`}
+                  </button>
+                )}
+              </div>
+
+              {zipInspection.hasUnsafePathsSanitized && (
+                <div className="callout callout--warning" role="note">
+                  <AlertTriangleIcon size={16} />
+                  <div>
+                    Some unsafe or traversal path segments inside this archive were automatically sanitized for safety.
+                  </div>
+                </div>
+              )}
+
+              {zipInspection.errorReason && (
+                <div className="callout callout--warning" role="note">
+                  <AlertTriangleIcon size={16} />
+                  <div>{zipInspection.errorReason}</div>
+                </div>
+              )}
+
+              <ul className="folder-tree-list">
+                {(showAllZipEntries
+                  ? zipInspection.entries
+                  : zipInspection.entries.slice(0, ZIP_PREVIEW_LIMIT)
+                ).map((entry) => (
+                  <li key={`${entry.index}-${entry.safePath}`} className="folder-tree-row">
+                    <span className="folder-tree-path" title={entry.safePath}>
+                      {entry.isDirectory ? <FolderIcon size={13} /> : <FileIcon size={13} />}
+                      <span>
+                        {entry.safePath}
+                        {entry.isDirectory ? '/' : ''}
+                      </span>
+                    </span>
+                    <span className="folder-tree-meta">
+                      <span>
+                        {entry.isDirectory ? 'Folder' : formatBytes(entry.uncompressedSize)}
+                      </span>
+                      {!entry.isDirectory && entry.supported && !zipInspection.errorReason && (
+                        <button
+                          type="button"
+                          className="btn btn--ghost btn--sm"
+                          onClick={() => void handleDownloadSingleZipEntry(entry)}
+                          aria-label={`Download ${entry.safePath}`}
+                        >
+                          <DownloadIcon size={13} />
+                        </button>
+                      )}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+
+              {!showAllZipEntries && zipInspection.entries.length > ZIP_PREVIEW_LIMIT && (
+                <div className="field-hint">
+                  + {formatNumber(zipInspection.entries.length - ZIP_PREVIEW_LIMIT)} more items inside this archive.
+                </div>
+              )}
+
+              {!hasDirectoryPickerSupport() && (
+                <div className="field-hint">
+                  Download the <code>.zip</code> archive and unzip it locally to restore the complete folder structure.
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="btn-row">
             <button
               type="button"
@@ -745,6 +924,23 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
                 {result.blob ? `Download ${result.filename}` : 'Download Blocked (Failed Check)'}
               </span>
             </button>
+
+            {result.blob &&
+              zipInspection?.isValidZip &&
+              !zipInspection.hasUnsupportedEntries &&
+              !zipInspection.errorReason &&
+              hasDirectoryPickerSupport() && (
+                <button
+                  type="button"
+                  className="btn btn--secondary"
+                  disabled={isExtractingFolder}
+                  onClick={() => void handleExtractFolder()}
+                  data-testid="extract-folder-btn"
+                >
+                  <FolderIcon size={16} />
+                  <span>{isExtractingFolder ? 'Extracting…' : 'Extract Folder to Disk…'}</span>
+                </button>
+              )}
 
             <button type="button" className="btn btn--secondary" onClick={handleClear}>
               <InfoIcon size={15} />

@@ -1,7 +1,8 @@
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, test, type Download, type Page } from '@playwright/test';
+import { extractZipEntry, inspectZipArchive } from '../../src/core/zipArchive';
 
 const SCREENSHOT_DIR = resolve(
   fileURLToPath(new URL('../../test-results/screenshots', import.meta.url)),
@@ -646,5 +647,142 @@ test.describe('FileBridge production E2E (real Chrome)', () => {
 
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
+  });
+
+  test('transfers a nested folder through FILEBRIDGE/1 and encrypted FILEBRIDGE/ENC/1 byte-for-byte in real Chrome', async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    const fixtureRoot = resolve(
+      fileURLToPath(new URL('../../test-results/e2e-folder-fixture', import.meta.url)),
+    );
+    const folderDir = join(fixtureRoot, 'DemoFolder');
+    const nestedDir = join(folderDir, 'nested');
+    const unicodeDir = join(folderDir, '日本語');
+
+    const readmeBytes = new TextEncoder().encode('Hello FileBridge Folder Transfer!\n'.repeat(20));
+    const pngBytes = new Uint8Array([
+      137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+      0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ]);
+    const unicodeBytes = new TextEncoder().encode('Folder unicode payload 🚀');
+
+    rmSync(fixtureRoot, { recursive: true, force: true });
+    mkdirSync(nestedDir, { recursive: true });
+    mkdirSync(unicodeDir, { recursive: true });
+    writeFileSync(join(folderDir, 'readme.txt'), readmeBytes);
+    writeFileSync(join(nestedDir, 'image.png'), pngBytes);
+    writeFileSync(join(unicodeDir, 'メモ.txt'), unicodeBytes);
+
+    try {
+      await page.goto('/');
+
+      // 1. Plain FILEBRIDGE/1 folder round trip
+      await page.getByTestId('encode-folder-input').setInputFiles(folderDir);
+      await expect(page.getByTestId('file-info-card')).toContainText('DemoFolder.zip');
+      await expect(page.getByTestId('folder-preview-list')).toContainText('DemoFolder/readme.txt');
+      await expect(page.getByTestId('folder-preview-list')).toContainText(
+        'DemoFolder/nested/image.png',
+      );
+      await expect(page.getByTestId('folder-preview-list')).toContainText('DemoFolder/日本語/メモ.txt');
+
+      await page.getByRole('button', { name: /Convert Folder to Text/i }).click();
+      await expect(page.getByTestId('encode-output-textarea')).toBeVisible({ timeout: 20_000 });
+
+      const plainTxtPromise = page.waitForEvent('download');
+      await page.getByRole('button', { name: /Download \.txt/i }).click();
+      const plainTxtDownload = await plainTxtPromise;
+      const plainTxtBytes = await readDownloadBytes(plainTxtDownload);
+
+      await page.getByRole('tab', { name: /Text.*File/i }).click();
+      await page.getByTestId('decode-file-input').setInputFiles({
+        name: plainTxtDownload.suggestedFilename(),
+        mimeType: 'text/plain',
+        buffer: Buffer.from(plainTxtBytes),
+      });
+      await page.getByRole('button', { name: /^Decode$/i }).click();
+      await expect(page.getByTestId('integrity-verified')).toBeVisible({ timeout: 20_000 });
+      await expect(page.getByTestId('decoded-folder-contents')).toContainText(
+        'DemoFolder/nested/image.png',
+      );
+
+      const plainZipPromise = page.waitForEvent('download');
+      await page.getByTestId('download-reconstructed-btn').click();
+      const plainZipDownload = await plainZipPromise;
+      expect(plainZipDownload.suggestedFilename()).toBe('DemoFolder.zip');
+      const plainZipBytes = await readDownloadBytes(plainZipDownload);
+      const plainZipBlob = new Blob([plainZipBytes as BlobPart], { type: 'application/zip' });
+      const plainInsp = await inspectZipArchive(plainZipBlob);
+      expect(plainInsp.isValidZip).toBe(true);
+      expect(plainInsp.fileCount).toBe(3);
+
+      const plainByPath = new Map(plainInsp.entries.map((e) => [e.safePath, e]));
+      expect(
+        Buffer.from(await extractZipEntry(plainZipBlob, plainByPath.get('DemoFolder/readme.txt')!)),
+      ).toEqual(Buffer.from(readmeBytes));
+      expect(
+        Buffer.from(
+          await extractZipEntry(plainZipBlob, plainByPath.get('DemoFolder/nested/image.png')!),
+        ),
+      ).toEqual(Buffer.from(pngBytes));
+      expect(
+        Buffer.from(
+          await extractZipEntry(plainZipBlob, plainByPath.get('DemoFolder/日本語/メモ.txt')!),
+        ),
+      ).toEqual(Buffer.from(unicodeBytes));
+
+      // 2. Encrypted FILEBRIDGE/ENC/1 folder round trip (hides folder & nested paths)
+      await page.getByRole('tab', { name: /File.*Text/i }).click();
+      await page.getByRole('radio', { name: /Encrypted Package/i }).click();
+      await page.getByTestId('encode-folder-input').setInputFiles(folderDir);
+      await page.getByTestId('encode-password-input').fill('Folder-E2E-Pass-2026!');
+      await page.getByTestId('encode-confirm-password-input').fill('Folder-E2E-Pass-2026!');
+      await page.getByRole('button', { name: /Encrypt Folder to Text/i }).click();
+      await expect(page.getByTestId('encode-output-textarea')).toBeVisible({ timeout: 25_000 });
+
+      const encTxtPromise = page.waitForEvent('download');
+      await page.getByRole('button', { name: /Download Encrypted \.txt/i }).click();
+      const encTxtDownload = await encTxtPromise;
+      const encTxtBytes = await readDownloadBytes(encTxtDownload);
+      const encTxtStr = Buffer.from(encTxtBytes).toString('utf8');
+      expect(encTxtStr).toContain('FILEBRIDGE/ENC/1');
+      expect(encTxtStr).not.toContain('DemoFolder');
+      expect(encTxtStr).not.toContain('image.png');
+      expect(encTxtStr).not.toContain('メモ.txt');
+
+      await page.getByRole('tab', { name: /Text.*File/i }).click();
+      await page.getByTestId('decode-file-input').setInputFiles({
+        name: encTxtDownload.suggestedFilename(),
+        mimeType: 'text/plain',
+        buffer: Buffer.from(encTxtBytes),
+      });
+      await page.getByTestId('decode-password-input').fill('Folder-E2E-Pass-2026!');
+      await page.getByRole('button', { name: /Decrypt & Reconstruct File/i }).click();
+      await expect(page.getByTestId('integrity-verified')).toBeVisible({ timeout: 25_000 });
+      await expect(page.getByTestId('decoded-folder-contents')).toContainText(
+        'DemoFolder/日本語/メモ.txt',
+      );
+
+      const encZipPromise = page.waitForEvent('download');
+      await page.getByTestId('download-reconstructed-btn').click();
+      const encZipDownload = await encZipPromise;
+      expect(encZipDownload.suggestedFilename()).toBe('DemoFolder.zip');
+      const encZipBytes = await readDownloadBytes(encZipDownload);
+      const encZipBlob = new Blob([encZipBytes as BlobPart], { type: 'application/zip' });
+      const encInsp = await inspectZipArchive(encZipBlob);
+      expect(encInsp.isValidZip).toBe(true);
+      expect(encInsp.fileCount).toBe(3);
+
+      expect(consoleErrors).toEqual([]);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      rmSync(fixtureRoot, { recursive: true, force: true });
+    }
   });
 });

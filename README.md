@@ -91,22 +91,23 @@ npm run test:e2e
 
 ## Using FileBridge
 
-### Workspace A: File → Text
+### Workspace A: File or Folder → Text
 
-1. Drag and drop any file into the dropzone, or click to browse. (No file-type restriction; PDF, images, audio, video, ZIP, executables, documents, unknown binaries, and zero-byte files are all supported.)
-2. Review the detected filename, extension, MIME type, and file size.
-3. Choose a transfer mode:
+1. Drag and drop any file **or nested folder**, or click **Choose File** / **Choose Folder**. (No file-type restriction; PDF, images, audio, video, ZIP, executables, documents, unknown binaries, zero-byte files, and multi-level folders including empty subdirectories are all supported.)
+2. Folders are automatically packed locally in the Web Worker into a standard UTF-8 `.zip` archive (adaptive `deflate-raw` compression via native `CompressionStream`, falling back to `Store` when already compressed).
+3. Review the detected filename (or `<folder>.zip` + folder contents preview), extension, MIME type, and size.
+4. Choose a transfer mode:
    - **Standard Base64** — plain Base64 text for maximum compatibility with external Base64 tools.
    - **FileBridge Package** — preserves original filename, MIME type, byte size, and SHA-256 checksum (`FILEBRIDGE/1`, unencrypted).
-   - **Encrypted Package** — password-protects the **entire** file and metadata using **AES-256-GCM** + **Argon2id** (`FILEBRIDGE/ENC/1`).
-4. *(Optional)* Open **Advanced Settings**:
+   - **Encrypted Package** — password-protects the **entire** file/folder archive and metadata (including the folder name and every nested path) using **AES-256-GCM** + **Argon2id** (`FILEBRIDGE/ENC/1`).
+5. *(Optional)* Open **Advanced Settings**:
    - In **Encrypted Package** mode, choose a KDF profile (`Argon2id` 64 MiB default / 19 MiB low-memory / 128 MiB high / `PBKDF2-HMAC-SHA256` 600,000 iterations).
    - In non-encrypted modes, optionally enable **XOR + Base64 mode** (obfuscation only, NOT encryption).
    - Toggle 76-character line wrapping.
-5. Click **Convert to Text** (or **Encrypt & Convert to Text**).
-6. Use **Copy** (outputs up to 10 MiB) or **Download .txt** (for encrypted packages, downloads as `filebridge-encrypted-<id>.txt` so even the `.txt` filename does not reveal the original filename).
+6. Click **Convert to Text** / **Convert Folder to Text** (or **Encrypt & Convert to Text** / **Encrypt Folder to Text**).
+7. Use **Copy** (outputs up to 10 MiB) or **Download .txt** (for encrypted packages, downloads as `filebridge-encrypted-<id>.txt` so even the `.txt` filename does not reveal the original filename or folder name).
 
-### Workspace B: Text → File
+### Workspace B: Text → File / Folder
 
 1. Paste encoded text into the editor **or** drag/drop/import a `.txt` file.
 2. FileBridge automatically inspects the header and detects:
@@ -122,7 +123,9 @@ npm run test:e2e
    - **Integrity Verified** — reconstructed bytes match the SHA-256 hash and file size byte-for-byte.
    - **Integrity Verification Failed** — checksum or size mismatch (wrong XOR key or corrupted text). Download is blocked so corrupted files are never silently saved.
    - **Decoded (No Embedded Checksum)** — raw Base64/Data URI contains no embedded hash; computed SHA-256 is displayed for manual verification.
-7. Click **Download** to save the reconstructed binary file.
+7. Click **Download** to save the reconstructed binary file (or `.zip` archive). For verified `.zip` / folder archives, FileBridge also displays an **Archive / Folder Contents** preview with:
+   - **Per-file Download** buttons (with IEEE 802.3 CRC-32 verification per extracted entry).
+   - **Extract Folder to Disk…** button in Chromium browsers supporting the File System Access API (`showDirectoryPicker`), recreating nested folders safely with Zip Slip path sanitization and Zip Bomb uncompressed-size limits.
 
 ---
 
