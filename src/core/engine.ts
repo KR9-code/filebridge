@@ -5,6 +5,7 @@ import {
   encodeBase64ToBytes,
   parseDataUriPrefix,
 } from './base64';
+import { BlobChunkAccumulator } from './blobAccumulator';
 import {
   DEFAULT_KDF_PROFILE,
   assertWebCryptoAvailable,
@@ -53,6 +54,8 @@ import {
   ENCODE_CHUNK_BYTES,
   ENCRYPTED_CHUNK_BYTES,
   ENCRYPTED_PACKAGE_FORMAT_VERSION,
+  EXTENDED_MAX_ENCODED_INPUT_BYTES,
+  EXTENDED_MAX_FILE_SIZE_BYTES,
   FileBridgeError,
   GCM_NONCE_PREFIX_BYTES,
   GCM_TAG_BITS,
@@ -77,6 +80,14 @@ const UTF8_ENCODER = new TextEncoder();
 const ASCII_DECODER = new TextDecoder('ascii');
 const UTF8_DECODER = new TextDecoder('utf-8');
 const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+function getMaxFileLimit(allowExtended?: boolean): number {
+  return allowExtended ? EXTENDED_MAX_FILE_SIZE_BYTES : MAX_FILE_SIZE_BYTES;
+}
+
+function getMaxEncodedLimit(allowExtended?: boolean): number {
+  return allowExtended ? EXTENDED_MAX_ENCODED_INPUT_BYTES : MAX_ENCODED_INPUT_BYTES;
+}
 
 function bytesToHexPrefix(bytes: Uint8Array, byteCount = 4): string {
   const count = Math.min(bytes.byteLength, byteCount);
@@ -162,11 +173,16 @@ async function encodeEncryptedPackageEngine(
 
   assertWebCryptoAvailable();
 
+  const maxFileLimit = getMaxFileLimit(options.allowExtendedSize);
   const totalSize = file.size;
-  if (totalSize > MAX_FILE_SIZE_BYTES) {
+  if (totalSize > maxFileLimit) {
     throw new FileBridgeError(
       'FILE_TOO_LARGE',
-      `File exceeds the tested browser limit of 100 MiB (${Math.round(totalSize / (1024 * 1024))} MiB selected).`,
+      `File exceeds the ${formatBytes(maxFileLimit)} limit (${formatBytes(totalSize)} selected).${
+        options.allowExtendedSize
+          ? ''
+          : ` Enable Extended Large-File Mode (up to ${formatBytes(EXTENDED_MAX_FILE_SIZE_BYTES)}) in Advanced Settings if needed.`
+      }`,
     );
   }
 
@@ -212,99 +228,106 @@ async function encodeEncryptedPackageEngine(
 
   const hasher = new Sha256Hasher();
   const b64Encoder = new Base64StreamEncoder({ lineWrap: lineWrap ? 76 : 0 });
-  const b64Chunks: BlobPart[] = [];
+  const outputAcc = new BlobChunkAccumulator();
+
+  outputAcc.pushBytes(UTF8_ENCODER.encode(headerText));
 
   const pushFramed = (ciphertextWithTag: Uint8Array): void => {
     const framed = frameEncryptedChunk(ciphertextWithTag);
     const encoded = b64Encoder.pushBytes(framed);
     if (encoded.byteLength > 0) {
-      b64Chunks.push(encoded as BlobPart);
+      outputAcc.pushBytes(encoded);
     }
   };
 
-  let offset = 0;
-  for (let chunkIndex = 0; chunkIndex < dataChunkCount; chunkIndex += 1) {
-    assertNotCancelled(isCancelled);
+  let outputBlob: Blob;
+  let sha256: string;
 
-    const end = Math.min(offset + chunkSize, totalSize);
-    const plaintextChunk = await readBlobChunk(file, offset, end);
-
-    try {
+  try {
+    let offset = 0;
+    for (let chunkIndex = 0; chunkIndex < dataChunkCount; chunkIndex += 1) {
       assertNotCancelled(isCancelled);
-      hasher.update(plaintextChunk);
 
-      const nonce = deriveChunkNonce(noncePrefixBytes, chunkIndex);
-      const aad = buildChunkAad(
+      const end = Math.min(offset + chunkSize, totalSize);
+      const plaintextChunk = await readBlobChunk(file, offset, end);
+
+      try {
+        assertNotCancelled(isCancelled);
+        hasher.update(plaintextChunk);
+
+        const nonce = deriveChunkNonce(noncePrefixBytes, chunkIndex);
+        const aad = buildChunkAad(
+          canonicalHeaderBytes,
+          transferIdBytes,
+          chunkIndex,
+          totalChunks,
+          0,
+        );
+        const ciphertextWithTag = await encryptChunkAesGcm(aesKey, nonce, plaintextChunk, aad);
+        pushFramed(ciphertextWithTag);
+      } finally {
+        plaintextChunk.fill(0);
+      }
+
+      offset = end;
+      onProgress?.(
+        makeProgress(
+          'encrypting',
+          offset,
+          totalSize,
+          `Encrypting chunk ${chunkIndex + 1} of ${dataChunkCount} (AES-256-GCM)…`,
+        ),
+      );
+    }
+
+    assertNotCancelled(isCancelled);
+    onProgress?.(makeProgress('finalizing', totalSize, totalSize, 'Encrypting package metadata…'));
+
+    // Encrypt the inner FileBridge metadata manifest as the final authenticated chunk (kind = 1)
+    sha256 = hasher.digestHex();
+    const innerManifest: FileBridgePackageMetadataV1 = {
+      format: 'filebridge',
+      version: PACKAGE_FORMAT_VERSION,
+      filename: sanitizedFilename,
+      mimeType: sanitizedMimeType,
+      size: totalSize,
+      encoding: 'aes-256-gcm',
+      sha256,
+      createdAt: new Date().toISOString(),
+    };
+
+    const manifestBytes = UTF8_ENCODER.encode(JSON.stringify(innerManifest));
+    try {
+      const manifestNonce = deriveChunkNonce(noncePrefixBytes, dataChunkCount);
+      const manifestAad = buildChunkAad(
         canonicalHeaderBytes,
         transferIdBytes,
-        chunkIndex,
+        dataChunkCount,
         totalChunks,
-        0,
+        1,
       );
-      const ciphertextWithTag = await encryptChunkAesGcm(aesKey, nonce, plaintextChunk, aad);
-      pushFramed(ciphertextWithTag);
+      const encryptedManifest = await encryptChunkAesGcm(
+        aesKey,
+        manifestNonce,
+        manifestBytes,
+        manifestAad,
+      );
+      pushFramed(encryptedManifest);
     } finally {
-      plaintextChunk.fill(0);
+      manifestBytes.fill(0);
     }
 
-    offset = end;
-    onProgress?.(
-      makeProgress(
-        'encrypting',
-        offset,
-        totalSize,
-        `Encrypting chunk ${chunkIndex + 1} of ${dataChunkCount} (AES-256-GCM)…`,
-      ),
-    );
+    const finalB64 = b64Encoder.finish();
+    if (finalB64.byteLength > 0) {
+      outputAcc.pushBytes(finalB64);
+    }
+
+    outputAcc.pushBytes(UTF8_ENCODER.encode(buildEncryptedPackageFooter()));
+    outputBlob = outputAcc.toBlob('text/plain;charset=utf-8');
+  } catch (err) {
+    outputAcc.clear();
+    throw err;
   }
-
-  assertNotCancelled(isCancelled);
-  onProgress?.(makeProgress('finalizing', totalSize, totalSize, 'Encrypting package metadata…'));
-
-  // Encrypt the inner FileBridge metadata manifest as the final authenticated chunk (kind = 1)
-  const sha256 = hasher.digestHex();
-  const innerManifest: FileBridgePackageMetadataV1 = {
-    format: 'filebridge',
-    version: PACKAGE_FORMAT_VERSION,
-    filename: sanitizedFilename,
-    mimeType: sanitizedMimeType,
-    size: totalSize,
-    encoding: 'aes-256-gcm',
-    sha256,
-    createdAt: new Date().toISOString(),
-  };
-
-  const manifestBytes = UTF8_ENCODER.encode(JSON.stringify(innerManifest));
-  try {
-    const manifestNonce = deriveChunkNonce(noncePrefixBytes, dataChunkCount);
-    const manifestAad = buildChunkAad(
-      canonicalHeaderBytes,
-      transferIdBytes,
-      dataChunkCount,
-      totalChunks,
-      1,
-    );
-    const encryptedManifest = await encryptChunkAesGcm(
-      aesKey,
-      manifestNonce,
-      manifestBytes,
-      manifestAad,
-    );
-    pushFramed(encryptedManifest);
-  } finally {
-    manifestBytes.fill(0);
-  }
-
-  const finalB64 = b64Encoder.finish();
-  if (finalB64.byteLength > 0) {
-    b64Chunks.push(finalB64 as BlobPart);
-  }
-
-  const footer = buildEncryptedPackageFooter();
-  const outputBlob = new Blob(
-    [UTF8_ENCODER.encode(headerText), ...b64Chunks, UTF8_ENCODER.encode(footer)],
-    { type: 'text/plain;charset=utf-8' },
-  );
 
   const { previewText, isPreviewTruncated, totalChars } = await buildPreviewText(outputBlob);
 
@@ -413,16 +436,13 @@ async function decodeEncryptedPackageEngine(
   const b64Decoder = new Base64StreamDecoder();
   const frameParser = new EncryptedFrameStreamParser(header.chunkSize);
   const hasher = new Sha256Hasher();
-  const plaintextChunks: Uint8Array[] = [];
+  const plaintextAcc = new BlobChunkAccumulator({ zeroOnFlush: true });
   let reconstructedSizeBytes = 0;
   let processedChunks = 0;
   let decryptedManifestBytes: Uint8Array | null = null;
 
   const clearPlaintextBuffers = (): void => {
-    for (const chunk of plaintextChunks) {
-      chunk.fill(0);
-    }
-    plaintextChunks.length = 0;
+    plaintextAcc.clear();
     if (decryptedManifestBytes) {
       decryptedManifestBytes.fill(0);
       decryptedManifestBytes = null;
@@ -488,7 +508,7 @@ async function decodeEncryptedPackageEngine(
 
     if (chunkKind === 0) {
       hasher.update(plain);
-      plaintextChunks.push(plain);
+      plaintextAcc.pushBytes(plain);
       reconstructedSizeBytes += plain.byteLength;
     } else {
       decryptedManifestBytes = plain;
@@ -613,10 +633,8 @@ async function decodeEncryptedPackageEngine(
     }
 
     // Assemble plaintext Blob ONLY after every chunk authenticated AND inner SHA-256 verified.
-    // Then immediately wipe raw Uint8Array plaintext copies from the JS/worker heap.
-    const outputBlob = new Blob(plaintextChunks as BlobPart[], {
-      type: 'application/octet-stream',
-    });
+    // Then immediately clear accumulator references and wipe any residual JS-heap plaintext.
+    const outputBlob = plaintextAcc.toBlob('application/octet-stream');
     clearPlaintextBuffers();
 
     return {
@@ -675,8 +693,20 @@ function makeProgress(
  * at chunk borders never splits a code point (for ASCII/Base64 this is always safe).
  */
 async function readBlobChunk(blob: Blob, start: number, end: number): Promise<Uint8Array> {
-  const buffer = await blob.slice(start, end).arrayBuffer();
-  return new Uint8Array(buffer);
+  try {
+    const buffer = await blob.slice(start, end).arrayBuffer();
+    return new Uint8Array(buffer);
+  } catch (err) {
+    const name = err instanceof Error ? err.name : '';
+    const msg = err instanceof Error ? err.message : '';
+    if (name === 'NotReadableError' || /could not be read/i.test(msg)) {
+      throw new FileBridgeError(
+        'FILE_TOO_LARGE',
+        'Browser storage or memory limit reached while reading this large file. Click Clear (or open a fresh tab) to free browser Blob storage, or transfer smaller files.',
+      );
+    }
+    throw err;
+  }
 }
 
 /**
@@ -703,6 +733,7 @@ export async function encodeFileEngine(
 
     const archive = await createZipArchive(options.folderEntries, {
       compress: true,
+      maxTotalBytes: getMaxFileLimit(options.allowExtendedSize),
       isCancelled,
       onProgress: (processedBytes, totalBytes, completedCount, totalEntries) => {
         onProgress?.(
@@ -767,11 +798,16 @@ async function encodeStandardOrXorEngine(
   } = options;
   const { onProgress, isCancelled } = callbacks;
 
+  const maxFileLimit = getMaxFileLimit(options.allowExtendedSize);
   const totalSize = file.size;
-  if (totalSize > MAX_FILE_SIZE_BYTES) {
+  if (totalSize > maxFileLimit) {
     throw new FileBridgeError(
       'FILE_TOO_LARGE',
-      `File exceeds the tested browser limit of 100 MiB (${Math.round(totalSize / (1024 * 1024))} MiB selected).`,
+      `File exceeds the ${formatBytes(maxFileLimit)} limit (${formatBytes(totalSize)} selected).${
+        options.allowExtendedSize
+          ? ''
+          : ` Enable Extended Large-File Mode (up to ${formatBytes(EXTENDED_MAX_FILE_SIZE_BYTES)}) in Advanced Settings if needed.`
+      }`,
     );
   }
 
@@ -784,7 +820,7 @@ async function encodeStandardOrXorEngine(
   const sanitizedMimeType = sanitizeMimeType(mimeType);
   const encoding: EncodingAlgorithm = useXor ? 'xor+base64' : 'base64';
   const hasher = new Sha256Hasher();
-  const payloadChunks: Uint8Array[] = [];
+  const payloadAcc = new BlobChunkAccumulator();
   let payloadByteCount = 0;
 
   try {
@@ -818,13 +854,12 @@ async function encodeStandardOrXorEngine(
           lineWrap: lineWrap ? 76 : 0,
         });
 
-        payloadChunks.push(encodedBytes);
+        payloadAcc.pushBytes(encodedBytes);
         payloadByteCount += encodedBytes.byteLength;
 
         // Add newline separator between wrapped non-final chunks so line lengths stay exact 76 chars
         if (lineWrap && !isLastChunk && encodedBytes.byteLength > 0) {
-          const nl = new Uint8Array([10]);
-          payloadChunks.push(nl);
+          payloadAcc.pushBytes(new Uint8Array([10]));
           payloadByteCount += 1;
         }
 
@@ -844,7 +879,7 @@ async function encodeStandardOrXorEngine(
     onProgress?.(makeProgress('finalizing', totalSize, totalSize, 'Finalizing output…'));
 
     const sha256 = hasher.digestHex();
-    const parts: BlobPart[] = [];
+    let outputBlob: Blob;
 
     if (outputFormat === 'package') {
       const header = buildPackageHeader({
@@ -859,14 +894,18 @@ async function encodeStandardOrXorEngine(
         createdAt: new Date().toISOString(),
       });
       const footer = buildPackageFooter(payloadByteCount > 0);
-      parts.push(UTF8_ENCODER.encode(header));
-      for (const c of payloadChunks) parts.push(c as BlobPart);
-      parts.push(UTF8_ENCODER.encode(footer));
+      outputBlob = new Blob(
+        [
+          UTF8_ENCODER.encode(header),
+          payloadAcc.toBlob('application/octet-stream'),
+          UTF8_ENCODER.encode(footer),
+        ],
+        { type: 'text/plain;charset=utf-8' },
+      );
     } else {
-      for (const c of payloadChunks) parts.push(c as BlobPart);
+      outputBlob = payloadAcc.toBlob('text/plain;charset=utf-8');
     }
 
-    const outputBlob = new Blob(parts, { type: 'text/plain;charset=utf-8' });
     const outputSizeBytes = outputBlob.size;
 
     // Build preview text safely without ever allocating a giant string for huge files
@@ -941,10 +980,15 @@ export async function decodeTextEngine(
     throw new FileBridgeError('EMPTY_INPUT', 'Paste encoded text or upload a .txt file to decode.');
   }
 
-  if (totalInputBytes > MAX_ENCODED_INPUT_BYTES) {
+  const maxEncodedLimit = getMaxEncodedLimit(options.allowExtendedSize);
+  if (totalInputBytes > maxEncodedLimit) {
     throw new FileBridgeError(
       'INPUT_TOO_LARGE',
-      `Encoded input exceeds the tested browser limit of ${formatBytes(MAX_ENCODED_INPUT_BYTES)} (${formatBytes(totalInputBytes)} provided).`,
+      `Encoded input exceeds the ${formatBytes(maxEncodedLimit)} limit (${formatBytes(totalInputBytes)} provided).${
+        options.allowExtendedSize
+          ? ''
+          : ` Enable Extended Large-File Mode (up to ${formatBytes(EXTENDED_MAX_ENCODED_INPUT_BYTES)} text) in Advanced Settings if needed.`
+      }`,
     );
   }
 
@@ -1081,7 +1125,10 @@ export async function decodeTextEngine(
 
   const decoder = new Base64StreamDecoder();
   const hasher = new Sha256Hasher();
-  const outputChunks: Uint8Array[] = [];
+  const outputAcc = new BlobChunkAccumulator({ zeroOnFlush: usesXor });
+  const sniffCap = 65_536;
+  const sniffPrefix = new Uint8Array(sniffCap);
+  let sniffWritten = 0;
   let reconstructedSizeBytes = 0;
   let fullDataHasBinaryBytes = false;
   const payloadTotalBytes = Math.max(0, payloadEndByte - payloadStartByte);
@@ -1130,11 +1177,18 @@ export async function decodeTextEngine(
         if (keyBytes) {
           xorTransformInPlace(decoded, keyBytes, reconstructedSizeBytes);
         }
-        if (shouldSniffType && !fullDataHasBinaryBytes && hasBinaryControlBytes(decoded)) {
-          fullDataHasBinaryBytes = true;
+        if (shouldSniffType) {
+          if (sniffWritten < sniffCap) {
+            const copyLen = Math.min(decoded.byteLength, sniffCap - sniffWritten);
+            sniffPrefix.set(decoded.subarray(0, copyLen), sniffWritten);
+            sniffWritten += copyLen;
+          }
+          if (!fullDataHasBinaryBytes && hasBinaryControlBytes(decoded)) {
+            fullDataHasBinaryBytes = true;
+          }
         }
         hasher.update(decoded);
-        outputChunks.push(decoded);
+        outputAcc.pushBytes(decoded);
         reconstructedSizeBytes += decoded.byteLength;
       }
 
@@ -1157,30 +1211,27 @@ export async function decodeTextEngine(
       if (keyBytes) {
         xorTransformInPlace(tailDecoded, keyBytes, reconstructedSizeBytes);
       }
-      if (shouldSniffType && !fullDataHasBinaryBytes && hasBinaryControlBytes(tailDecoded)) {
-        fullDataHasBinaryBytes = true;
+      if (shouldSniffType) {
+        if (sniffWritten < sniffCap) {
+          const copyLen = Math.min(tailDecoded.byteLength, sniffCap - sniffWritten);
+          sniffPrefix.set(tailDecoded.subarray(0, copyLen), sniffWritten);
+          sniffWritten += copyLen;
+        }
+        if (!fullDataHasBinaryBytes && hasBinaryControlBytes(tailDecoded)) {
+          fullDataHasBinaryBytes = true;
+        }
       }
       hasher.update(tailDecoded);
-      outputChunks.push(tailDecoded);
+      outputAcc.pushBytes(tailDecoded);
       reconstructedSizeBytes += tailDecoded.byteLength;
     }
 
     // Auto-detect real file type & extension from decoded bytes for headerless raw Base64
     // (and generic octet-stream Data URIs), including after XOR reversal.
     if (shouldSniffType && reconstructedSizeBytes > 0) {
-      const sampleCap = 65_536;
-      const sampleLen = Math.min(reconstructedSizeBytes, sampleCap);
-      const sampleBytes = new Uint8Array(sampleLen);
-      let written = 0;
-      for (const chunk of outputChunks) {
-        if (written >= sampleLen) break;
-        const copyLen = Math.min(chunk.byteLength, sampleLen - written);
-        sampleBytes.set(chunk.subarray(0, copyLen), written);
-        written += copyLen;
-      }
-
+      const sampleBytes = sniffPrefix.subarray(0, sniffWritten);
       const detected = detectFileType(sampleBytes, {
-        isPartialPrefix: reconstructedSizeBytes > sampleLen,
+        isPartialPrefix: reconstructedSizeBytes > sniffWritten,
         fullDataHasBinaryBytes,
       });
 
@@ -1241,10 +1292,13 @@ export async function decodeTextEngine(
     }
 
     // Never expose a corrupted payload as a downloadable Blob when integrity fails
-    const blob =
-      integrityStatus === 'failed'
-        ? null
-        : new Blob(outputChunks as BlobPart[], { type: 'application/octet-stream' });
+    let blob: Blob | null;
+    if (integrityStatus === 'failed') {
+      outputAcc.clear();
+      blob = null;
+    } else {
+      blob = outputAcc.toBlob('application/octet-stream');
+    }
 
     const extension = extractExtension(filename);
 
@@ -1266,6 +1320,9 @@ export async function decodeTextEngine(
       packageVersion,
       durationMs: performance.now() - startTime,
     };
+  } catch (err) {
+    outputAcc.clear();
+    throw err;
   } finally {
     if (keyBytes) {
       keyBytes.fill(0);

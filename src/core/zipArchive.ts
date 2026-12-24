@@ -1,3 +1,5 @@
+import { BlobChunkAccumulator } from './blobAccumulator';
+import { formatBytes } from './format';
 import { extractExtension, sanitizeRelativePath } from './sanitize';
 import {
   FileBridgeError,
@@ -20,7 +22,37 @@ const ZIP_METHOD_STORE = 0;
 const ZIP_METHOD_DEFLATE = 8;
 
 const MIN_BYTES_FOR_DEFLATE = 64;
+const MAX_DEFLATE_ENTRY_BYTES = 32 * 1024 * 1024; // Stream Store zero-copy above 32 MiB
+const STREAM_CRC_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB streaming CRC-32 window
 const MAX_EOCD_SEARCH_BYTES = 65_557; // 22-byte EOCD + 65535 max comment
+
+const ALREADY_COMPRESSED_EXTENSIONS = new Set([
+  '.zip',
+  '.gz',
+  '.bz2',
+  '.xz',
+  '.7z',
+  '.rar',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.avif',
+  '.mp4',
+  '.mkv',
+  '.mov',
+  '.webm',
+  '.avi',
+  '.mp3',
+  '.m4a',
+  '.ogg',
+  '.flac',
+  '.aac',
+  '.pdf',
+  '.woff',
+  '.woff2',
+]);
 
 const UTF8_ENCODER = new TextEncoder();
 const UTF8_DECODER = new TextDecoder('utf-8');
@@ -35,15 +67,41 @@ for (let i = 0; i < 256; i += 1) {
   CRC32_TABLE[i] = c >>> 0;
 }
 
+export function crc32Update(crc: number, bytes: Uint8Array): number {
+  let c = crc >>> 0;
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    c = CRC32_TABLE[(c ^ bytes[i]!) & 0xff]! ^ (c >>> 8);
+  }
+  return c >>> 0;
+}
+
+export function crc32Finalize(crc: number): number {
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
 /**
  * Standard IEEE 802.3 CRC-32 checksum (matches PKZIP specification).
  */
 export function crc32(bytes: Uint8Array): number {
+  return crc32Finalize(crc32Update(0xffffffff, bytes));
+}
+
+async function computeBlobCrc32Streaming(
+  blob: Blob,
+  isCancelled?: () => boolean,
+): Promise<number> {
   let crc = 0xffffffff;
-  for (let i = 0; i < bytes.byteLength; i += 1) {
-    crc = CRC32_TABLE[(crc ^ bytes[i]!) & 0xff]! ^ (crc >>> 8);
+  let offset = 0;
+  while (offset < blob.size) {
+    if (isCancelled?.()) {
+      throw new FileBridgeError('CANCELLED', 'Operation cancelled by user.');
+    }
+    const end = Math.min(offset + STREAM_CRC_CHUNK_BYTES, blob.size);
+    const chunk = new Uint8Array(await blob.slice(offset, end).arrayBuffer());
+    crc = crc32Update(crc, chunk);
+    offset = end;
   }
-  return (crc ^ 0xffffffff) >>> 0;
+  return crc32Finalize(crc);
 }
 
 function toDosDateTime(timestampMs?: number): { dosTime: number; dosDate: number } {
@@ -203,6 +261,7 @@ function deduplicateSafePath(rawSafePath: string, isDirectory: boolean, used: Se
 
 export interface CreateZipOptions {
   compress?: boolean;
+  maxTotalBytes?: number;
   onProgress?: (
     processedBytes: number,
     totalBytes: number,
@@ -229,7 +288,7 @@ export async function createZipArchive(
   entries: FolderEntryInput[],
   options: CreateZipOptions = {},
 ): Promise<CreatedZipArchive> {
-  const { compress = true, onProgress, isCancelled } = options;
+  const { compress = true, maxTotalBytes = MAX_FILE_SIZE_BYTES, onProgress, isCancelled } = options;
 
   if (entries.length === 0) {
     throw new FileBridgeError('EMPTY_INPUT', 'Selected folder contains no files or subdirectories.');
@@ -255,15 +314,15 @@ export async function createZipArchive(
     );
   }
 
-  if (rawTotalBytes > MAX_FILE_SIZE_BYTES) {
+  if (rawTotalBytes > maxTotalBytes) {
     throw new FileBridgeError(
       'FILE_TOO_LARGE',
-      `Selected folder exceeds the tested browser limit of 100 MiB (${Math.round(rawTotalBytes / (1024 * 1024))} MiB total).`,
+      `Selected folder exceeds the ${formatBytes(maxTotalBytes)} limit (${formatBytes(rawTotalBytes)} total).`,
     );
   }
 
   const usedPaths = new Set<string>();
-  const bodyParts: BlobPart[] = [];
+  const bodyAcc = new BlobChunkAccumulator();
   const centralParts: Uint8Array[] = [];
   let currentOffset = 0;
   let centralDirSize = 0;
@@ -274,6 +333,7 @@ export async function createZipArchive(
 
   for (let i = 0; i < entries.length; i += 1) {
     if (isCancelled?.()) {
+      bodyAcc.clear();
       throw new FileBridgeError('CANCELLED', 'Operation cancelled by user.');
     }
 
@@ -291,22 +351,40 @@ export async function createZipArchive(
     let method = ZIP_METHOD_STORE;
     let crc = 0;
     let uncompressedSize = 0;
-    let payload: Uint8Array = new Uint8Array(0);
+    let compressedSize = 0;
+    let payloadBytes: Uint8Array | null = null;
+    let payloadBlob: Blob | null = null;
 
     if (!isDir && entry.file) {
-      const rawBytes = new Uint8Array(await entry.file.arrayBuffer());
-      if (isCancelled?.()) {
-        throw new FileBridgeError('CANCELLED', 'Operation cancelled by user.');
-      }
-      uncompressedSize = rawBytes.byteLength;
-      crc = crc32(rawBytes);
-      payload = rawBytes;
+      const fileBlob = entry.file;
+      uncompressedSize = fileBlob.size;
+      const ext = extractExtension(sanitized.safePath);
+      const skipDeflate =
+        !compress ||
+        uncompressedSize < MIN_BYTES_FOR_DEFLATE ||
+        uncompressedSize > MAX_DEFLATE_ENTRY_BYTES ||
+        ALREADY_COMPRESSED_EXTENSIONS.has(ext);
 
-      if (compress && uncompressedSize >= MIN_BYTES_FOR_DEFLATE) {
+      if (skipDeflate) {
+        // Zero-copy Store path: stream CRC-32 in 4 MiB slices and attach original Blob directly
+        crc = await computeBlobCrc32Streaming(fileBlob, isCancelled);
+        compressedSize = uncompressedSize;
+        payloadBlob = uncompressedSize > 0 ? fileBlob : null;
+      } else {
+        const rawBytes = new Uint8Array(await fileBlob.arrayBuffer());
+        if (isCancelled?.()) {
+          bodyAcc.clear();
+          throw new FileBridgeError('CANCELLED', 'Operation cancelled by user.');
+        }
+        crc = crc32(rawBytes);
         const deflated = await deflateRaw(rawBytes);
         if (deflated && deflated.byteLength < uncompressedSize) {
           method = ZIP_METHOD_DEFLATE;
-          payload = deflated;
+          payloadBytes = deflated;
+          compressedSize = deflated.byteLength;
+        } else {
+          payloadBytes = rawBytes;
+          compressedSize = uncompressedSize;
         }
       }
 
@@ -316,7 +394,6 @@ export async function createZipArchive(
       writtenDirs += 1;
     }
 
-    const compressedSize = payload.byteLength;
     const localHeaderOffset = currentOffset;
 
     // 30-byte Local File Header
@@ -335,11 +412,14 @@ export async function createZipArchive(
     lfhView.setUint16(28, 0, true); // extra length
     lfh.set(nameBytes, 30);
 
-    bodyParts.push(lfh as BlobPart);
+    bodyAcc.pushBytes(lfh);
     currentOffset += lfh.byteLength;
 
-    if (compressedSize > 0) {
-      bodyParts.push(payload as BlobPart);
+    if (payloadBlob) {
+      bodyAcc.pushBlob(payloadBlob);
+      currentOffset += compressedSize;
+    } else if (payloadBytes && payloadBytes.byteLength > 0) {
+      bodyAcc.pushBytes(payloadBytes);
       currentOffset += compressedSize;
     }
 
@@ -386,14 +466,15 @@ export async function createZipArchive(
   eocdView.setUint32(16, currentOffset, true);
   eocdView.setUint16(20, 0, true); // comment length
 
-  const blob = new Blob([...bodyParts, ...(centralParts as BlobPart[]), eocd as BlobPart], {
-    type: 'application/zip',
-  });
+  const blob = new Blob(
+    [bodyAcc.toBlob('application/octet-stream'), ...(centralParts as BlobPart[]), eocd as BlobPart],
+    { type: 'application/zip' },
+  );
 
-  if (blob.size > MAX_FILE_SIZE_BYTES) {
+  if (blob.size > maxTotalBytes) {
     throw new FileBridgeError(
       'FILE_TOO_LARGE',
-      `Resulting ZIP archive exceeds the tested browser limit of 100 MiB (${Math.round(blob.size / (1024 * 1024))} MiB).`,
+      `Resulting ZIP archive exceeds the ${formatBytes(maxTotalBytes)} limit (${formatBytes(blob.size)}).`,
     );
   }
 
@@ -452,7 +533,10 @@ function emptyInspection(archiveSizeBytes: number, errorReason: string): ZipArch
  * Enforces Zip Slip path sanitization, entry count caps, ZIP64 sentinel rejection, and
  * uncompressed total byte bounds against Zip Bombs.
  */
-export async function inspectZipArchive(zipBlob: Blob): Promise<ZipArchiveInspection> {
+export async function inspectZipArchive(
+  zipBlob: Blob,
+  maxUncompressedBytes: number = MAX_ZIP_UNCOMPRESSED_BYTES,
+): Promise<ZipArchiveInspection> {
   const archiveSize = zipBlob.size;
   if (archiveSize < 22) {
     return emptyInspection(archiveSize, 'Not a valid ZIP archive (too small).');
@@ -599,10 +683,9 @@ export async function inspectZipArchive(zipBlob: Blob): Promise<ZipArchiveInspec
   }
 
   let errorReason: string | undefined;
-  if (totalUncompressedBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
+  if (totalUncompressedBytes > maxUncompressedBytes) {
     hasUnsupportedEntries = true;
-    errorReason =
-      'Archive uncompressed size exceeds 100 MiB safety limit for in-browser extraction. Download the .zip file directly.';
+    errorReason = `Archive uncompressed size exceeds ${formatBytes(maxUncompressedBytes)} safety limit for in-browser extraction. Download the .zip file directly.`;
   }
 
   return {
@@ -622,7 +705,11 @@ export async function inspectZipArchive(zipBlob: Blob): Promise<ZipArchiveInspec
  * Extracts and verifies a single file entry from a ZIP Blob.
  * Enforces bounded streaming inflation and strict IEEE 802.3 CRC-32 validation.
  */
-export async function extractZipEntry(zipBlob: Blob, entry: ZipEntryInfo): Promise<Uint8Array> {
+export async function extractZipEntry(
+  zipBlob: Blob,
+  entry: ZipEntryInfo,
+  maxUncompressedBytes: number = MAX_ZIP_UNCOMPRESSED_BYTES,
+): Promise<Uint8Array> {
   if (entry.isDirectory) {
     throw new FileBridgeError('UNKNOWN_ERROR', 'Cannot extract a directory entry as a file.');
   }
@@ -638,10 +725,10 @@ export async function extractZipEntry(zipBlob: Blob, entry: ZipEntryInfo): Promi
       `Entry "${entry.safePath}" uses unsupported compression method (${entry.method}). Download the .zip file to extract it locally.`,
     );
   }
-  if (entry.uncompressedSize > MAX_ZIP_UNCOMPRESSED_BYTES) {
+  if (entry.uncompressedSize > maxUncompressedBytes) {
     throw new FileBridgeError(
       'FILE_TOO_LARGE',
-      `Entry "${entry.safePath}" exceeds the 100 MiB in-browser extraction limit.`,
+      `Entry "${entry.safePath}" exceeds the ${formatBytes(maxUncompressedBytes)} in-browser extraction limit.`,
     );
   }
   if (entry.localHeaderOffset + 30 > zipBlob.size) {

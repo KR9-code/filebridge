@@ -37,7 +37,7 @@ export function triggerBlobDownload(blob: Blob, filename: string): string {
 
     const timer = setTimeout(() => {
       revokeObjectUrl(objectUrl);
-    }, 15_000);
+    }, 60_000);
     timers.set(objectUrl, timer);
 
     return safeName;

@@ -3,8 +3,11 @@ import { detectInputFormat } from '../core/detect';
 import { formatBytes, formatDuration, formatNumber } from '../core/format';
 import { extractExtension, sanitizeFilename } from '../core/sanitize';
 import {
+  EXTENDED_MAX_ENCODED_INPUT_BYTES,
+  EXTENDED_MAX_ZIP_UNCOMPRESSED_BYTES,
   FileBridgeError,
   MAX_ENCODED_INPUT_BYTES,
+  MAX_ZIP_UNCOMPRESSED_BYTES,
   TEXT_INPUT_PREVIEW_LIMIT_BYTES,
   type DecodeResult,
   type ProgressUpdate,
@@ -66,6 +69,8 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
   const [userEditedFilename, setUserEditedFilename] = useState(false);
   const [expectedSha256, setExpectedSha256] = useState('');
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [allowExtendedSize, setAllowExtendedSize] = useState(false);
+  const [pendingLargeTextFile, setPendingLargeTextFile] = useState<File | null>(null);
 
   const [isProcessing, setIsProcessing] = useState(false);
   const [progress, setProgress] = useState<ProgressUpdate | null>(null);
@@ -101,7 +106,10 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
         const header = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
         if (cancelled || !isZipMagicBytes(header)) return;
 
-        const inspection = await inspectZipArchive(blob);
+        const maxZipBytes = allowExtendedSize
+          ? EXTENDED_MAX_ZIP_UNCOMPRESSED_BYTES
+          : MAX_ZIP_UNCOMPRESSED_BYTES;
+        const inspection = await inspectZipArchive(blob, maxZipBytes);
         if (!cancelled && inspection.isValidZip) {
           setZipInspection(inspection);
         }
@@ -113,7 +121,7 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
     return () => {
       cancelled = true;
     };
-  }, [result]);
+  }, [result, allowExtendedSize]);
 
   // Detect format rapidly from header sample (never scans entire huge file)
   const detection = useMemo(() => {
@@ -134,15 +142,21 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
     }
   }, [detection.kind, detection.suggestedFilename, userEditedFilename]);
 
-  const handleLoadTextFile = async (file: File | null | undefined) => {
+  const handleLoadTextFile = async (
+    file: File | null | undefined,
+    extendedOverride = allowExtendedSize,
+  ) => {
     if (!file) return;
 
-    const validation = validateTextFileForDecode(file);
+    const validation = validateTextFileForDecode(file, extendedOverride);
     if (!validation.valid && validation.error) {
       setError(validation.error.message);
+      setPendingLargeTextFile(validation.canUnlockExtended ? file : null);
       onToast('error', validation.error.message);
       return;
     }
+
+    setPendingLargeTextFile(null);
 
     try {
       const sampleEnd = Math.min(file.size, 32 * 1024);
@@ -188,6 +202,15 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
   const hasInput = loadedFile !== null || pastedText.trim().length > 0;
   const effectiveCharCount = loadedFile ? loadedFile.size : pastedText.length;
 
+  const handleEnableExtendedAndLoad = () => {
+    setAllowExtendedSize(true);
+    const pending = pendingLargeTextFile;
+    setPendingLargeTextFile(null);
+    if (pending) {
+      void handleLoadTextFile(pending, true);
+    }
+  };
+
   const handleDecode = async () => {
     if (!hasInput) {
       const msg = 'Paste encoded text or upload a .txt file first.';
@@ -211,6 +234,7 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
     }
 
     setError(null);
+    setPendingLargeTextFile(null);
     setResult(null);
     setIsProcessing(true);
     setProgress({
@@ -235,6 +259,7 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
             detection.kind === 'filebridge-package' || detection.kind === 'filebridge-encrypted'
               ? undefined
               : expectedSha256.trim() || undefined,
+          allowExtendedSize,
         },
         (update) => setProgress(update),
       );
@@ -291,8 +316,11 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
 
   const handleDownloadSingleZipEntry = async (entry: ZipEntryInfo) => {
     if (!result || !result.blob || result.integrityStatus === 'failed') return;
+    const maxZipBytes = allowExtendedSize
+      ? EXTENDED_MAX_ZIP_UNCOMPRESSED_BYTES
+      : MAX_ZIP_UNCOMPRESSED_BYTES;
     try {
-      const bytes = await extractZipEntry(result.blob, entry);
+      const bytes = await extractZipEntry(result.blob, entry, maxZipBytes);
       const baseName = sanitizeFilename(entry.safePath.split('/').pop() ?? entry.safePath, 'file.bin');
       const entryBlob = new Blob([bytes as BlobPart], { type: 'application/octet-stream' });
       const savedName = triggerBlobDownload(entryBlob, baseName);
@@ -307,8 +335,16 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
   const handleExtractFolder = async () => {
     if (!result || !result.blob || !zipInspection || result.integrityStatus === 'failed') return;
     setIsExtractingFolder(true);
+    const maxZipBytes = allowExtendedSize
+      ? EXTENDED_MAX_ZIP_UNCOMPRESSED_BYTES
+      : MAX_ZIP_UNCOMPRESSED_BYTES;
     try {
-      const outcome = await extractZipToDirectory(result.blob, zipInspection);
+      const outcome = await extractZipToDirectory(
+        result.blob,
+        zipInspection,
+        undefined,
+        maxZipBytes,
+      );
       if (outcome.cancelled) {
         onToast('info', 'Folder extraction cancelled.');
       } else {
@@ -359,6 +395,7 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
     setUserEditedFilename(false);
     setExpectedSha256('');
     setError(null);
+    setPendingLargeTextFile(null);
     setResult(null);
     setZipInspection(null);
     setShowAllZipEntries(false);
@@ -439,7 +476,9 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
             <p className="dropzone-hint">
               {loadedFile
                 ? `${formatBytes(loadedFile.size)} loaded — streams directly without freezing the page`
-                : `Drag and drop here, or click to select a file (up to ${formatBytes(MAX_ENCODED_INPUT_BYTES)}).`}
+                : `Drag and drop here, or click to select a file (up to ${formatBytes(
+                    allowExtendedSize ? EXTENDED_MAX_ENCODED_INPUT_BYTES : MAX_ENCODED_INPUT_BYTES,
+                  )}).`}
             </p>
           </div>
         </div>
@@ -640,79 +679,102 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
         </div>
       )}
 
-      {/* Advanced options for Raw Base64 (optional XOR key + optional expected SHA-256) */}
-      {isRawLike && (
-        <div className="advanced-box">
-          <button
-            type="button"
-            className="advanced-toggle"
-            onClick={() => setAdvancedOpen((prev) => !prev)}
-            aria-expanded={advancedOpen}
+      {/* Advanced options (Extended Large-File Mode always available; XOR / SHA-256 for raw Base64) */}
+      <div className="advanced-box">
+        <button
+          type="button"
+          className="advanced-toggle"
+          onClick={() => setAdvancedOpen((prev) => !prev)}
+          aria-expanded={advancedOpen}
+        >
+          <span>
+            {isRawLike
+              ? 'Advanced Settings (Optional XOR Key / SHA-256 / Extended Limit)'
+              : `Advanced Settings${allowExtendedSize ? ' (Extended Mode active)' : ''}`}
+          </span>
+          <span
+            style={{
+              display: 'inline-flex',
+              transform: advancedOpen ? 'rotate(180deg)' : 'rotate(0deg)',
+              transition: 'transform 0.15s ease',
+            }}
           >
-            <span>Advanced Settings (Optional XOR Key / SHA-256 Checksum)</span>
-            <span
-              style={{
-                display: 'inline-flex',
-                transform: advancedOpen ? 'rotate(180deg)' : 'rotate(0deg)',
-                transition: 'transform 0.15s ease',
-              }}
-            >
-              <ChevronDownIcon size={16} />
-            </span>
-          </button>
+            <ChevronDownIcon size={16} />
+          </span>
+        </button>
 
-          {advancedOpen && (
-            <div className="advanced-body">
-              <div className="field-group">
-                <label htmlFor="decode-raw-xor-key" className="field-label">
-                  XOR Key (only if raw text was XOR-transformed)
-                </label>
-                <div className="input-row">
+        {advancedOpen && (
+          <div className="advanced-body">
+            {isRawLike && (
+              <>
+                <div className="field-group">
+                  <label htmlFor="decode-raw-xor-key" className="field-label">
+                    XOR Key (only if raw text was XOR-transformed)
+                  </label>
+                  <div className="input-row">
+                    <input
+                      id="decode-raw-xor-key"
+                      type={showXorKey ? 'text' : 'password'}
+                      className="text-input text-input--mono"
+                      placeholder="Leave blank for standard Base64"
+                      value={xorKey}
+                      onChange={(e) => setXorKey(e.target.value)}
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => setShowXorKey((prev) => !prev)}
+                      aria-label={showXorKey ? 'Hide XOR key' : 'Show XOR key'}
+                    >
+                      {showXorKey ? <EyeOffIcon size={16} /> : <EyeIcon size={16} />}
+                    </button>
+                  </div>
+                  <span className="field-hint">
+                    XOR is reversible obfuscation only — not cryptographic encryption.
+                  </span>
+                </div>
+
+                <div className="field-group">
+                  <label htmlFor="expected-sha256" className="field-label">
+                    Expected SHA-256 Checksum (optional)
+                  </label>
                   <input
-                    id="decode-raw-xor-key"
-                    type={showXorKey ? 'text' : 'password'}
+                    id="expected-sha256"
+                    type="text"
                     className="text-input text-input--mono"
-                    placeholder="Leave blank for standard Base64"
-                    value={xorKey}
-                    onChange={(e) => setXorKey(e.target.value)}
-                    autoComplete="off"
+                    placeholder="64-character hex SHA-256 digest"
+                    value={expectedSha256}
+                    onChange={(e) => setExpectedSha256(e.target.value)}
                     spellCheck={false}
                   />
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    onClick={() => setShowXorKey((prev) => !prev)}
-                    aria-label={showXorKey ? 'Hide XOR key' : 'Show XOR key'}
-                  >
-                    {showXorKey ? <EyeOffIcon size={16} /> : <EyeIcon size={16} />}
-                  </button>
+                  <span className="field-hint">
+                    Raw Base64 has no embedded hash. Paste a separately shared SHA-256 digest to verify integrity.
+                  </span>
                 </div>
-                <span className="field-hint">
-                  XOR is reversible obfuscation only — not cryptographic encryption.
-                </span>
-              </div>
+              </>
+            )}
 
-              <div className="field-group">
-                <label htmlFor="expected-sha256" className="field-label">
-                  Expected SHA-256 Checksum (optional)
-                </label>
-                <input
-                  id="expected-sha256"
-                  type="text"
-                  className="text-input text-input--mono"
-                  placeholder="64-character hex SHA-256 digest"
-                  value={expectedSha256}
-                  onChange={(e) => setExpectedSha256(e.target.value)}
-                  spellCheck={false}
-                />
-                <span className="field-hint">
-                  Raw Base64 has no embedded hash. Paste a separately shared SHA-256 digest to verify integrity.
-                </span>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={allowExtendedSize}
+                onChange={(e) => setAllowExtendedSize(e.target.checked)}
+                data-testid="decode-extended-size-checkbox"
+              />
+              <span>
+                <strong>
+                  Extended Large-File Mode (up to {formatBytes(EXTENDED_MAX_ENCODED_INPUT_BYTES)} text)
+                </strong>
+                <div className="field-hint">
+                  Default tested limit is {formatBytes(MAX_ENCODED_INPUT_BYTES)}. Experimental — recommended in a fresh tab on 64-bit desktop browsers with sufficient RAM and free temp disk space.
+                </div>
+              </span>
+            </label>
+          </div>
+        )}
+      </div>
 
       {/* Decode button */}
       <div className="btn-row">
@@ -755,7 +817,19 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
       {error && (
         <div className="callout callout--error" role="alert" data-testid="decode-error">
           <XCircleIcon size={17} />
-          <div>{error}</div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-start' }}>
+            <div>{error}</div>
+            {pendingLargeTextFile && (
+              <button
+                type="button"
+                className="btn btn--secondary btn--sm"
+                onClick={handleEnableExtendedAndLoad}
+                data-testid="unlock-extended-decode-btn"
+              >
+                Enable Extended Mode (up to {formatBytes(EXTENDED_MAX_ENCODED_INPUT_BYTES)})
+              </button>
+            )}
+          </div>
         </div>
       )}
 

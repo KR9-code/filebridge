@@ -785,4 +785,174 @@ test.describe('FileBridge production E2E (real Chrome)', () => {
       rmSync(fixtureRoot, { recursive: true, force: true });
     }
   });
+
+  test('streams 200 MiB binary file through FILEBRIDGE/1 and FILEBRIDGE/ENC/1 in real Chrome with Blob spooling', async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto('/');
+
+    // Intercept Blob downloads in-page so 270 MiB outputs never hit Playwright CDP/disk IPC caps
+    await page.evaluate(() => {
+      const w = window as unknown as Record<string, unknown>;
+      const origCreateObjectURL = URL.createObjectURL.bind(URL);
+      const origClick = HTMLAnchorElement.prototype.click;
+      w.__capturedBlobs = new Map<string, Blob>();
+      w.__lastDownload = null;
+      URL.createObjectURL = (obj: Blob | MediaSource) => {
+        const url = origCreateObjectURL(obj);
+        if (obj instanceof Blob) {
+          (w.__capturedBlobs as Map<string, Blob>).set(url, obj);
+        }
+        return url;
+      };
+      HTMLAnchorElement.prototype.click = function () {
+        if (this.download && this.href.startsWith('blob:')) {
+          const blob = (w.__capturedBlobs as Map<string, Blob>).get(this.href) ?? null;
+          w.__lastDownload = { name: this.download, blob };
+          return;
+        }
+        return origClick.call(this);
+      };
+    });
+
+    const run200MiBRoundTrip = async (encrypted: boolean) => {
+      await page.getByRole('tab', { name: /File.*Text/i }).click();
+      if (encrypted) {
+        await page.getByRole('radio', { name: /Encrypted Package/i }).click();
+      } else {
+        await page.getByRole('radio', { name: /FileBridge Package/i }).click();
+      }
+
+      // Attach a zero-copy 200 MiB synthetic File (200 x shared 1 MiB chunk)
+      await page.evaluate((isEnc) => {
+        const unit = new Uint8Array(1024 * 1024);
+        for (let i = 0; i < unit.length; i += 4096) {
+          unit[i] = (i >>> 12) & 0xff;
+          unit[i + 1] = isEnc ? 0xa5 : 0x5a;
+        }
+        const file = new File(
+          Array.from({ length: 200 }, () => unit),
+          isEnc ? 'video-200mb-enc.bin' : 'video-200mb.bin',
+          { type: 'application/octet-stream' },
+        );
+        const input = document.querySelector(
+          '[data-testid="encode-file-input"]',
+        ) as HTMLInputElement;
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        input.files = dt.files;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      }, encrypted);
+
+      if (encrypted) {
+        await page.getByTestId('encode-password-input').fill('Large-File-Pass-2026!');
+        await page.getByTestId('encode-confirm-password-input').fill('Large-File-Pass-2026!');
+      }
+
+      const rafPromise = page.evaluate(
+        () =>
+          new Promise<number>((resolve) => {
+            let ticks = 0;
+            const start = performance.now();
+            const step = () => {
+              ticks += 1;
+              if (performance.now() - start >= 400) {
+                resolve(ticks);
+                return;
+              }
+              requestAnimationFrame(step);
+            };
+            requestAnimationFrame(step);
+          }),
+      );
+
+      await page
+        .getByRole('button', {
+          name: encrypted ? /Encrypt & Convert to Text/i : /Convert to Text/i,
+        })
+        .click();
+      const rafTicks = await rafPromise;
+      expect(rafTicks).toBeGreaterThan(2);
+
+      await expect(page.getByTestId('encode-output-textarea')).toBeVisible({ timeout: 45_000 });
+      const previewVal = await page.getByTestId('encode-output-textarea').inputValue();
+      expect(previewVal).toContain('Preview truncated');
+
+      const expectedSha256 = (await page.getByTestId('encode-sha256').textContent())?.trim();
+      expect(expectedSha256).toMatch(/^[0-9a-f]{64}$/);
+
+      // Trigger download capture of the ~270 MiB encoded .txt Blob
+      await page
+        .getByRole('button', { name: encrypted ? /Download Encrypted \.txt/i : /Download \.txt/i })
+        .click();
+
+      const encBlobSize = await page.evaluate(() => {
+        const w = window as unknown as { __lastDownload: { name: string; blob: Blob | null } };
+        return w.__lastDownload?.blob?.size ?? 0;
+      });
+      expect(encBlobSize).toBeGreaterThan(260 * 1024 * 1024);
+
+      // Feed captured encoded Blob directly into Workspace B
+      await page.getByRole('tab', { name: /Text.*File/i }).click();
+      await page.evaluate(() => {
+        const w = window as unknown as {
+          __lastDownload: { name: string; blob: Blob };
+          __capturedBlobs: Map<string, Blob>;
+        };
+        const file = new File([w.__lastDownload.blob], w.__lastDownload.name, {
+          type: 'text/plain',
+        });
+        const input = document.querySelector(
+          '[data-testid="decode-file-input"]',
+        ) as HTMLInputElement;
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        input.files = dt.files;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        w.__capturedBlobs.clear();
+      });
+
+      if (encrypted) {
+        await page.getByTestId('decode-password-input').fill('Large-File-Pass-2026!');
+        await page.getByRole('button', { name: /Decrypt & Reconstruct File/i }).click();
+      } else {
+        await page.getByRole('button', { name: /^Decode$/i }).click();
+      }
+
+      await expect(page.getByTestId('integrity-verified')).toBeVisible({ timeout: 45_000 });
+      const actualSha256 = (await page.getByTestId('file-sha256').last().textContent())?.trim();
+      expect(actualSha256).toBe(expectedSha256);
+
+      // Release Blobs between runs so Chrome's per-origin Blob backing store stays clear
+      await page.getByRole('button', { name: /^Clear$/i }).first().click();
+      await page.getByRole('tab', { name: /File.*Text/i }).click();
+      const clearA = page.getByRole('button', { name: /^Clear$/i }).first();
+      if (await clearA.isVisible()) {
+        await clearA.click();
+      }
+      await page.evaluate(() => {
+        const w = window as unknown as {
+          __lastDownload: { name: string; blob: Blob | null } | null;
+          __capturedBlobs: Map<string, Blob>;
+        };
+        w.__lastDownload = null;
+        w.__capturedBlobs.clear();
+      });
+    };
+
+    await run200MiBRoundTrip(false);
+    await run200MiBRoundTrip(true);
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
 });

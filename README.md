@@ -21,7 +21,8 @@ When two computers cannot directly exchange files (no shared network, blocked US
 
 ## Live App & HTTPS Hosting
 
-- **Live HTTPS app (GitHub Pages):** https://kr9-code.github.io/filebridge/
+- **Live HTTPS app (Cloudflare Pages):** https://fbridge.pages.dev/
+- **Mirror (GitHub Pages):** https://kr9-code.github.io/filebridge/
 - **Source code:** https://github.com/KR9-code/filebridge
 
 The hosted build runs over **enforced HTTPS** with a strict Content Security Policy (`default-src 'self'`, `connect-src 'self'`, `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`), `Referrer-Policy: no-referrer`, zero backend, and zero file uploads. Every operation executes locally in your browser and is cached by the service worker for offline use.
@@ -352,13 +353,33 @@ Optional fields:
 
 | Limit | Value | Reason |
 | --- | --- | --- |
-| Max input binary file | **100 MiB** | Keeps in-memory Blob assembly safe across desktop browsers (~135 MiB Base64 output). |
-| Max encoded text input | **150 MiB** | Accommodates a 100 MiB file encoded as Base64/encrypted text with line wrapping and armor. |
-| Large-file notice | **25 MiB** | Displays a notice recommending `.txt` download over clipboard copy. |
+| Default tested binary file / folder limit | **512 MiB** | Verified end-to-end in real Chrome for both `FILEBRIDGE/1` and `FILEBRIDGE/ENC/1` (~692 MiB text output). |
+| Default tested encoded text input | **720 MiB** | Accommodates a 512 MiB file encoded as Base64/encrypted text with line wrapping and armor. |
+| Extended Large-File Mode *(opt-in, experimental)* | **768 MiB** binary / **1080 MiB** (~1.05 GiB) text | Available in **Advanced Settings** (or 1-click unlock when selecting a file above 512 MiB). Recommended in a fresh tab on 64-bit desktop browsers with sufficient RAM and free temp disk space. |
+| Large-file notice | **50 MiB** | Displays a notice recommending `.txt` download over clipboard copy. |
 | Text editor preview cap | **200,000 chars** | Prevents DOM freezes when encoding/decoding large files. Full content is always preserved in the downloadable Blob. |
 | Clipboard copy soft cap | **10 MiB** | Prevents browser clipboard hangs; use **Download .txt** for larger outputs. |
 
-All encoding, XOR transformation, incremental SHA-256 hashing, and decoding stream in chunks (`1,575,936` bytes on encode — a multiple of both 3 and 57 so intermediate chunks never emit padding or ragged 76-char lines) inside a dedicated **Web Worker** with progress reporting and immediate cancellation.
+### Blob-Spooling Architecture
+
+All encoding, XOR transformation, incremental SHA-256 hashing, folder ZIP packing (with streaming CRC-32 and zero-copy `Store` for files > 32 MiB or already-compressed extensions like `.mp4`, `.zip`, `.png`, `.jpg`, and `.pdf`), and decoding run inside a dedicated **Web Worker**.
+
+Instead of accumulating giant chunk arrays in the JavaScript heap, output bytes are spooled into immutable `Blob` parts every **16 MiB** via `BlobChunkAccumulator` (zeroing raw heap buffers immediately after flushing in encrypted and XOR paths). That keeps the V8 JS heap around **6–8 MiB** even during 512–768 MiB transfers.
+
+### Empirical Large-File Chrome Benchmarks
+
+Measured in real Chrome with a fresh tab per transfer:
+
+| Size | Mode | Encoded `.txt` | Encode | Decode | V8 JS Heap | Result |
+| --- | --- | --- | --- | --- | --- | --- |
+| **200 MiB** | `FILEBRIDGE/1` | 270.2 MiB | 2.40 s | 3.40 s | 8 MiB | SHA-256 match (`rAF=119`) |
+| **200 MiB** | `FILEBRIDGE/ENC/1` | 270.2 MiB | 2.88 s | 3.35 s | 7 MiB | SHA-256 match (`rAF=121`) |
+| **512 MiB** | `FILEBRIDGE/1` | 691.6 MiB | 5.45 s | 7.93 s | 7 MiB | SHA-256 match (`rAF=121`) |
+| **512 MiB** | `FILEBRIDGE/ENC/1` | 691.7 MiB | 8.03 s | 11.07 s | 6 MiB | SHA-256 match |
+| **768 MiB** | `FILEBRIDGE/ENC/1` | 1037.5 MiB | 9.98 s | 13.46 s | 6 MiB | SHA-256 match *(768 MiB plain decode can hit Blob quota)* |
+| **1,024 MiB** | Both | — | `NotReadableError` | — | — | Exceeds Chrome's ~2 GiB per-origin Blob backing store quota |
+
+> **Why > 768 MiB is capped:** At 1 GiB, holding the input file + ~1.35× Base64 output + reconstructed output simultaneously exhausts Chrome's per-origin Blob backing store quota (~2 GiB), causing `NotReadableError`. Clearing prior outputs or opening a fresh tab releases Blob storage before another large transfer.
 
 ---
 

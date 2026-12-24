@@ -5,7 +5,9 @@ import { evaluatePasswordStrength } from '../core/passwordStrength';
 import { extractExtension } from '../core/sanitize';
 import {
   CLIPBOARD_SOFT_LIMIT_BYTES,
+  EXTENDED_MAX_FILE_SIZE_BYTES,
   FileBridgeError,
+  MAX_FILE_SIZE_BYTES,
   type EncodeResult,
   type KdfProfileId,
   type OutputFormat,
@@ -67,6 +69,12 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
   const [showPassword, setShowPassword] = useState(false);
   const [kdfProfile, setKdfProfile] = useState<KdfProfileId>(DEFAULT_KDF_PROFILE);
   const [lineWrap, setLineWrap] = useState(true);
+  const [allowExtendedSize, setAllowExtendedSize] = useState(false);
+  const [pendingLargeSource, setPendingLargeSource] = useState<
+    | { kind: 'file'; file: File }
+    | { kind: 'folder'; folder: SelectedFolderBundle }
+    | null
+  >(null);
 
   const passwordStrength = useMemo(() => evaluatePasswordStrength(password), [password]);
   const passwordsMismatch =
@@ -96,12 +104,13 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
     copyTimerRef.current = setTimeout(() => setCopiedTarget(null), 1800);
   };
 
-  const handleSelectedFile = (file: File | null | undefined) => {
+  const handleSelectedFile = (file: File | null | undefined, extendedOverride = allowExtendedSize) => {
     if (!file) return;
 
-    const validation = validateFileForEncode(file);
+    const validation = validateFileForEncode(file, extendedOverride);
     if (!validation.valid && validation.error) {
       setError(validation.error.message);
+      setPendingLargeSource(validation.canUnlockExtended ? { kind: 'file', file } : null);
       setSelectedFile(null);
       setSelectedFolder(null);
       setFileWarning(null);
@@ -110,6 +119,7 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
       return;
     }
 
+    setPendingLargeSource(null);
     setSelectedFolder(null);
     setFolderPreviewExpanded(false);
     setSelectedFile(file);
@@ -119,12 +129,16 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
     onToast('info', `Selected "${file.name}" (${formatBytes(file.size)}).`);
   };
 
-  const handleSelectedFolder = (folder: SelectedFolderBundle | null | undefined) => {
+  const handleSelectedFolder = (
+    folder: SelectedFolderBundle | null | undefined,
+    extendedOverride = allowExtendedSize,
+  ) => {
     if (!folder) return;
 
-    const validation = validateFolderForEncode(folder);
+    const validation = validateFolderForEncode(folder, extendedOverride);
     if (!validation.valid && validation.error) {
       setError(validation.error.message);
+      setPendingLargeSource(validation.canUnlockExtended ? { kind: 'folder', folder } : null);
       setSelectedFolder(null);
       setSelectedFile(null);
       setFileWarning(null);
@@ -133,6 +147,7 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
       return;
     }
 
+    setPendingLargeSource(null);
     setSelectedFile(null);
     setSelectedFolder(folder);
     setFolderPreviewExpanded(false);
@@ -143,6 +158,18 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
       'info',
       `Selected folder "${folder.folderName}" (${folder.fileCount} file${folder.fileCount === 1 ? '' : 's'}, ${formatBytes(folder.totalBytes)}).`,
     );
+  };
+
+  const handleEnableExtendedAndAccept = () => {
+    setAllowExtendedSize(true);
+    const pending = pendingLargeSource;
+    setPendingLargeSource(null);
+    if (!pending) return;
+    if (pending.kind === 'file') {
+      handleSelectedFile(pending.file, true);
+    } else {
+      handleSelectedFolder(pending.folder, true);
+    }
   };
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -166,7 +193,7 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
     e.stopPropagation();
     setIsDragging(false);
 
-    void collectDroppedSelection(e.dataTransfer).then(
+    void collectDroppedSelection(e.dataTransfer, allowExtendedSize).then(
       (selection) => {
         if (selection.kind === 'single-file') {
           handleSelectedFile(selection.file);
@@ -249,6 +276,7 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
               lineWrap,
               password: outputFormat === 'encrypted' ? password : undefined,
               kdfProfile: outputFormat === 'encrypted' ? kdfProfile : undefined,
+              allowExtendedSize,
             }
           : {
               file: selectedFile!,
@@ -260,6 +288,7 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
               lineWrap,
               password: outputFormat === 'encrypted' ? password : undefined,
               kdfProfile: outputFormat === 'encrypted' ? kdfProfile : undefined,
+              allowExtendedSize,
             },
         (update) => setProgress(update),
       );
@@ -346,6 +375,7 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
     revokeAllObjectUrls();
     setSelectedFile(null);
     setSelectedFolder(null);
+    setPendingLargeSource(null);
     setFolderPreviewExpanded(false);
     setFileWarning(null);
     setResult(null);
@@ -455,7 +485,8 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
                 : 'Drop any file or folder here'}
           </p>
           <p className="dropzone-hint">
-            Any single file, nested folder (auto-packed as .zip), zero-byte or unknown binaries — max 100 MB.
+            Any single file, nested folder (auto-packed as .zip), zero-byte or unknown binaries — max{' '}
+            {formatBytes(allowExtendedSize ? EXTENDED_MAX_FILE_SIZE_BYTES : MAX_FILE_SIZE_BYTES)}.
           </p>
         </div>
         <div className="dropzone-actions">
@@ -861,6 +892,32 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
                 </div>
               </span>
             </label>
+
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={allowExtendedSize}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setAllowExtendedSize(next);
+                  if (!next && selectedFile && selectedFile.size > MAX_FILE_SIZE_BYTES) {
+                    setSelectedFile(null);
+                    setResult(null);
+                  }
+                  if (!next && selectedFolder && selectedFolder.totalBytes > MAX_FILE_SIZE_BYTES) {
+                    setSelectedFolder(null);
+                    setResult(null);
+                  }
+                }}
+                data-testid="encode-extended-size-checkbox"
+              />
+              <span>
+                <strong>Extended Large-File Mode (up to {formatBytes(EXTENDED_MAX_FILE_SIZE_BYTES)})</strong>
+                <div className="field-hint">
+                  Default tested limit is {formatBytes(MAX_FILE_SIZE_BYTES)}. Experimental — recommended in a fresh tab on 64-bit desktop browsers with sufficient RAM and free temp disk space.
+                </div>
+              </span>
+            </label>
           </div>
         )}
       </div>
@@ -904,7 +961,19 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
       {error && (
         <div className="callout callout--error" role="alert">
           <XCircleIcon size={17} />
-          <div>{error}</div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-start' }}>
+            <div>{error}</div>
+            {pendingLargeSource && (
+              <button
+                type="button"
+                className="btn btn--secondary btn--sm"
+                onClick={handleEnableExtendedAndAccept}
+                data-testid="unlock-extended-encode-btn"
+              >
+                Enable Extended Mode (up to {formatBytes(EXTENDED_MAX_FILE_SIZE_BYTES)})
+              </button>
+            )}
+          </div>
         </div>
       )}
 

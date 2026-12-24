@@ -1,6 +1,7 @@
 import { formatBytes } from '../core/format';
 import { sanitizeFolderName, sanitizeRelativePath } from '../core/sanitize';
 import {
+  EXTENDED_MAX_FILE_SIZE_BYTES,
   FileBridgeError,
   MAX_FILE_SIZE_BYTES,
   MAX_FOLDER_FILES,
@@ -149,7 +150,11 @@ export type DroppedSelection =
  * - Single regular file -> `{ kind: 'single-file', file }` (existing behavior unchanged).
  * - Dropped directory (including empty subfolders) or multiple files -> `{ kind: 'folder', folder }`.
  */
-export async function collectDroppedSelection(dataTransfer: DataTransfer): Promise<DroppedSelection> {
+export async function collectDroppedSelection(
+  dataTransfer: DataTransfer,
+  allowExtendedSize = false,
+): Promise<DroppedSelection> {
+  const maxBytesLimit = allowExtendedSize ? EXTENDED_MAX_FILE_SIZE_BYTES : MAX_FILE_SIZE_BYTES;
   const items = Array.from(dataTransfer.items ?? []);
   const fsEntries: WebkitFileSystemEntry[] = [];
   let hasEntryApi = false;
@@ -191,10 +196,14 @@ export async function collectDroppedSelection(dataTransfer: DataTransfer): Promi
         `Dropped folder contains more than ${MAX_FOLDER_FILES.toLocaleString('en-US')} files.`,
       );
     }
-    if (totalBytes > MAX_FILE_SIZE_BYTES) {
+    if (totalBytes > maxBytesLimit) {
       throw new FileBridgeError(
         'FILE_TOO_LARGE',
-        `Dropped folder exceeds the tested browser limit of ${formatBytes(MAX_FILE_SIZE_BYTES)}.`,
+        `Dropped folder exceeds the ${formatBytes(maxBytesLimit)} limit.${
+          allowExtendedSize
+            ? ''
+            : ` Enable Extended Large-File Mode (up to ${formatBytes(EXTENDED_MAX_FILE_SIZE_BYTES)}) in Advanced Settings if needed.`
+        }`,
       );
     }
   };
@@ -274,6 +283,7 @@ export async function extractZipToDirectory(
   zipBlob: Blob,
   inspection: ZipArchiveInspection,
   onProgress?: (done: number, total: number, currentPath: string) => void,
+  maxUncompressedBytes?: number,
 ): Promise<{ extractedFiles: number; createdDirs: number; cancelled: boolean }> {
   const picker = (window as WindowWithDirectoryPicker).showDirectoryPicker;
   if (typeof picker !== 'function') {
@@ -322,7 +332,7 @@ export async function extractZipToDirectory(
       continue;
     }
 
-    const plainBytes = await extractZipEntry(zipBlob, entry);
+    const plainBytes = await extractZipEntry(zipBlob, entry, maxUncompressedBytes);
     const parentSegments = segments.slice(0, -1);
     const filename = segments[segments.length - 1]!;
     const parentDir = parentSegments.length > 0 ? await ensureDir(parentSegments) : rootDir;

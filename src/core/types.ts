@@ -1,9 +1,12 @@
-export const MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024; // 100 MiB binary file limit
-export const MAX_ENCODED_INPUT_BYTES = 150 * 1024 * 1024; // 150 MiB encoded text limit
+export const MAX_FILE_SIZE_BYTES = 512 * 1024 * 1024; // 512 MiB default tested binary limit
+export const MAX_ENCODED_INPUT_BYTES = 720 * 1024 * 1024; // 720 MiB default tested encoded text limit
+export const EXTENDED_MAX_FILE_SIZE_BYTES = 768 * 1024 * 1024; // 768 MiB optional extended limit
+export const EXTENDED_MAX_ENCODED_INPUT_BYTES = 1080 * 1024 * 1024; // 1080 MiB (~1.05 GiB) optional extended text limit
 export const MAX_FOLDER_FILES = 2_000; // Max files packed into a single folder archive
 export const MAX_ZIP_INSPECT_ENTRIES = 5_000; // Max Central Directory entries inspected
-export const MAX_ZIP_UNCOMPRESSED_BYTES = MAX_FILE_SIZE_BYTES; // Zip-bomb safety cap
-export const LARGE_FILE_WARNING_BYTES = 25 * 1024 * 1024; // 25 MiB soft warning threshold
+export const MAX_ZIP_UNCOMPRESSED_BYTES = MAX_FILE_SIZE_BYTES; // Default zip-bomb safety cap
+export const EXTENDED_MAX_ZIP_UNCOMPRESSED_BYTES = EXTENDED_MAX_FILE_SIZE_BYTES; // Extended zip-bomb safety cap
+export const LARGE_FILE_WARNING_BYTES = 50 * 1024 * 1024; // 50 MiB soft warning threshold
 export const TEXT_PREVIEW_LIMIT_CHARS = 200_000; // 200K chars preview cap in editor
 export const TEXT_INPUT_PREVIEW_LIMIT_BYTES = 256 * 1024; // 256 KiB preview cap for loaded .txt files
 export const CLIPBOARD_SOFT_LIMIT_BYTES = 10 * 1024 * 1024; // 10 MiB clipboard copy cap
@@ -170,6 +173,8 @@ export interface EncodeOptions {
   customKdfParams?: Partial<Argon2idParams | Pbkdf2Params>;
   /** When provided, packs these folder entries into a standard UTF-8 ZIP archive before encoding. */
   folderEntries?: FolderEntryInput[];
+  /** Opt-in extended large-file limit (up to 768 MiB binary / 1080 MiB encoded text). */
+  allowExtendedSize?: boolean;
 }
 
 export interface EncodeResult {
@@ -203,6 +208,8 @@ export interface DecodeOptions {
   password?: string;
   manualFilename?: string;
   expectedSha256?: string;
+  /** Opt-in extended large-file limit (up to 1080 MiB encoded text). */
+  allowExtendedSize?: boolean;
 }
 
 export interface DecodeResult {

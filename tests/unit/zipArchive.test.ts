@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
+import { BlobChunkAccumulator } from '../../src/core/blobAccumulator';
 import { decodeTextEngine, encodeFileEngine } from '../../src/core/engine';
 import { sanitizeFolderName, sanitizeRelativePath } from '../../src/core/sanitize';
-import { FileBridgeError, MAX_ZIP_UNCOMPRESSED_BYTES } from '../../src/core/types';
+import {
+  EXTENDED_MAX_ENCODED_INPUT_BYTES,
+  EXTENDED_MAX_FILE_SIZE_BYTES,
+  FileBridgeError,
+  MAX_ENCODED_INPUT_BYTES,
+  MAX_FILE_SIZE_BYTES,
+  MAX_ZIP_UNCOMPRESSED_BYTES,
+} from '../../src/core/types';
 import {
   crc32,
   createZipArchive,
@@ -9,6 +17,7 @@ import {
   inspectZipArchive,
   isZipMagicBytes,
 } from '../../src/core/zipArchive';
+import { validateFileForEncode, validateTextFileForDecode } from '../../src/services/fileValidator';
 
 const UTF8_ENC = new TextEncoder();
 const UTF8_DEC = new TextDecoder('utf-8');
@@ -202,10 +211,66 @@ describe('Folder ZIP archive codec & security defenses', () => {
     const bombInsp = await inspectZipArchive(bombZip);
     expect(bombInsp.isValidZip).toBe(true);
     expect(bombInsp.hasUnsupportedEntries).toBe(true);
-    expect(bombInsp.errorReason).toMatch(/100 MiB/i);
+    expect(bombInsp.errorReason).toMatch(/512 MB/i);
     await expect(extractZipEntry(bombZip, bombInsp.entries[0]!)).rejects.toBeInstanceOf(
       FileBridgeError,
     );
+  });
+
+  it('spools BlobChunkAccumulator batches, zeroes buffers on flush, and uses zero-copy Store for compressed media extensions', async () => {
+    const acc = new BlobChunkAccumulator({ flushBytes: 10, zeroOnFlush: true });
+    const c1 = new Uint8Array([1, 2, 3, 4, 5, 6]);
+    const c2 = new Uint8Array([7, 8, 9, 10, 11, 12]);
+    acc.pushBytes(c1);
+    // Not flushed yet (6 < 10)
+    expect(Array.from(c1)).toEqual([1, 2, 3, 4, 5, 6]);
+    acc.pushBytes(c2);
+    // Flushed at 12 >= 10, so raw heap buffers must be zeroed
+    expect(Array.from(c1)).toEqual([0, 0, 0, 0, 0, 0]);
+    expect(Array.from(c2)).toEqual([0, 0, 0, 0, 0, 0]);
+    const out = acc.toBlob('application/octet-stream');
+    expectBytesEqual(
+      new Uint8Array(await out.arrayBuffer()),
+      new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+    );
+
+    // Compressible bytes with .mp4 extension should use zero-copy Store (method 0)
+    const fakeMp4 = UTF8_ENC.encode('AAAA'.repeat(200));
+    const mp4Zip = await createZipArchive([
+      { relativePath: 'clip.mp4', file: new Blob([fakeMp4]) },
+    ]);
+    const mp4Insp = await inspectZipArchive(mp4Zip.blob);
+    expect(mp4Insp.entries[0]!.method).toBe(0);
+    expectBytesEqual(await extractZipEntry(mp4Zip.blob, mp4Insp.entries[0]!), fakeMp4);
+
+    // Extended size limit validator behavior (mock File size safely with Object.defineProperty)
+    const makeSizedFile = (name: string, size: number) => {
+      const f = new File([], name);
+      Object.defineProperty(f, 'size', { value: size });
+      return f;
+    };
+
+    expect(validateFileForEncode(makeSizedFile('big-200mb.bin', 200 * 1024 * 1024)).valid).toBe(true);
+    expect(validateFileForEncode(makeSizedFile('at-512mb.bin', MAX_FILE_SIZE_BYTES)).valid).toBe(true);
+    const overDefault = validateFileForEncode(makeSizedFile('at-640mb.bin', 640 * 1024 * 1024));
+    expect(overDefault.valid).toBe(false);
+    expect(overDefault.canUnlockExtended).toBe(true);
+    expect(validateFileForEncode(makeSizedFile('at-640mb.bin', 640 * 1024 * 1024), true).valid).toBe(true);
+    expect(
+      validateFileForEncode(makeSizedFile('too-huge.bin', EXTENDED_MAX_FILE_SIZE_BYTES + 1), true).valid,
+    ).toBe(false);
+
+    expect(validateTextFileForDecode(makeSizedFile('enc.txt', MAX_ENCODED_INPUT_BYTES)).valid).toBe(true);
+    const overDefaultTxt = validateTextFileForDecode(makeSizedFile('enc-900mb.txt', 900 * 1024 * 1024));
+    expect(overDefaultTxt.valid).toBe(false);
+    expect(overDefaultTxt.canUnlockExtended).toBe(true);
+    expect(validateTextFileForDecode(makeSizedFile('enc-900mb.txt', 900 * 1024 * 1024), true).valid).toBe(true);
+    expect(
+      validateTextFileForDecode(
+        makeSizedFile('enc-huge.txt', EXTENDED_MAX_ENCODED_INPUT_BYTES + 1),
+        true,
+      ).valid,
+    ).toBe(false);
   });
 
   it('round-trips a folder through FILEBRIDGE/1 and encrypted FILEBRIDGE/ENC/1 hiding all paths', async () => {

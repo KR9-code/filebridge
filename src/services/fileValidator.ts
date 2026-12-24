@@ -1,5 +1,7 @@
 import { formatBytes } from '../core/format';
 import {
+  EXTENDED_MAX_ENCODED_INPUT_BYTES,
+  EXTENDED_MAX_FILE_SIZE_BYTES,
   FileBridgeError,
   LARGE_FILE_WARNING_BYTES,
   MAX_ENCODED_INPUT_BYTES,
@@ -56,15 +58,25 @@ export interface FileValidationResult {
   valid: boolean;
   warning?: string;
   error?: FileBridgeError;
+  /** True when the file exceeds the default limit but fits inside Extended Large-File Mode. */
+  canUnlockExtended?: boolean;
 }
 
-export function validateFileForEncode(file: File): FileValidationResult {
-  if (file.size > MAX_FILE_SIZE_BYTES) {
+export function validateFileForEncode(
+  file: File,
+  allowExtendedSize = false,
+): FileValidationResult {
+  const limit = allowExtendedSize ? EXTENDED_MAX_FILE_SIZE_BYTES : MAX_FILE_SIZE_BYTES;
+  if (file.size > limit) {
+    const canUnlock = !allowExtendedSize && file.size <= EXTENDED_MAX_FILE_SIZE_BYTES;
     return {
       valid: false,
+      canUnlockExtended: canUnlock,
       error: new FileBridgeError(
         'FILE_TOO_LARGE',
-        `This file is ${formatBytes(file.size)}, which exceeds the tested browser limit of ${formatBytes(MAX_FILE_SIZE_BYTES)}.`,
+        canUnlock
+          ? `This file is ${formatBytes(file.size)}, which exceeds the default tested limit of ${formatBytes(MAX_FILE_SIZE_BYTES)}. Enable Extended Large-File Mode (up to ${formatBytes(EXTENDED_MAX_FILE_SIZE_BYTES)}) in Advanced Settings to process it on a 64-bit desktop browser.`
+          : `This file is ${formatBytes(file.size)}, which exceeds the maximum browser limit of ${formatBytes(limit)}.`,
       ),
     };
   }
@@ -72,7 +84,7 @@ export function validateFileForEncode(file: File): FileValidationResult {
   if (file.size > LARGE_FILE_WARNING_BYTES) {
     return {
       valid: true,
-      warning: `Large file (${formatBytes(file.size)}). Encoding runs in a background worker and outputs as a downloadable .txt file with a truncated preview.`,
+      warning: `Large file (${formatBytes(file.size)}). Encoding streams in a background worker in 16 MB Blob batches and outputs as a downloadable .txt file with a truncated preview.`,
     };
   }
 
@@ -86,7 +98,10 @@ export function validateFileForEncode(file: File): FileValidationResult {
   return { valid: true };
 }
 
-export function validateFolderForEncode(folder: SelectedFolderBundle): FileValidationResult {
+export function validateFolderForEncode(
+  folder: SelectedFolderBundle,
+  allowExtendedSize = false,
+): FileValidationResult {
   if (folder.fileCount === 0 && folder.directoryCount === 0) {
     return {
       valid: false,
@@ -107,12 +122,17 @@ export function validateFolderForEncode(folder: SelectedFolderBundle): FileValid
     };
   }
 
-  if (folder.totalBytes > MAX_FILE_SIZE_BYTES) {
+  const limit = allowExtendedSize ? EXTENDED_MAX_FILE_SIZE_BYTES : MAX_FILE_SIZE_BYTES;
+  if (folder.totalBytes > limit) {
+    const canUnlock = !allowExtendedSize && folder.totalBytes <= EXTENDED_MAX_FILE_SIZE_BYTES;
     return {
       valid: false,
+      canUnlockExtended: canUnlock,
       error: new FileBridgeError(
         'FILE_TOO_LARGE',
-        `This folder totals ${formatBytes(folder.totalBytes)}, which exceeds the tested browser limit of ${formatBytes(MAX_FILE_SIZE_BYTES)}.`,
+        canUnlock
+          ? `This folder totals ${formatBytes(folder.totalBytes)}, which exceeds the default tested limit of ${formatBytes(MAX_FILE_SIZE_BYTES)}. Enable Extended Large-File Mode (up to ${formatBytes(EXTENDED_MAX_FILE_SIZE_BYTES)}) in Advanced Settings to process it on a 64-bit desktop browser.`
+          : `This folder totals ${formatBytes(folder.totalBytes)}, which exceeds the maximum browser limit of ${formatBytes(limit)}.`,
       ),
     };
   }
@@ -128,14 +148,17 @@ export function validateFolderForEncode(folder: SelectedFolderBundle): FileValid
   if (folder.totalBytes > LARGE_FILE_WARNING_BYTES) {
     return {
       valid: true,
-      warning: `Large folder (${formatBytes(folder.totalBytes)} across ${folder.fileCount.toLocaleString('en-US')} files). Packing and encoding run in a background worker and output as a downloadable .txt file with a truncated preview.`,
+      warning: `Large folder (${formatBytes(folder.totalBytes)} across ${folder.fileCount.toLocaleString('en-US')} files). Packing and encoding stream in a background worker and output as a downloadable .txt file with a truncated preview.`,
     };
   }
 
   return { valid: true };
 }
 
-export function validateTextFileForDecode(file: File): FileValidationResult {
+export function validateTextFileForDecode(
+  file: File,
+  allowExtendedSize = false,
+): FileValidationResult {
   if (file.size === 0) {
     return {
       valid: false,
@@ -143,12 +166,17 @@ export function validateTextFileForDecode(file: File): FileValidationResult {
     };
   }
 
-  if (file.size > MAX_ENCODED_INPUT_BYTES) {
+  const limit = allowExtendedSize ? EXTENDED_MAX_ENCODED_INPUT_BYTES : MAX_ENCODED_INPUT_BYTES;
+  if (file.size > limit) {
+    const canUnlock = !allowExtendedSize && file.size <= EXTENDED_MAX_ENCODED_INPUT_BYTES;
     return {
       valid: false,
+      canUnlockExtended: canUnlock,
       error: new FileBridgeError(
         'INPUT_TOO_LARGE',
-        `This text file is ${formatBytes(file.size)}, which exceeds the tested input limit of ${formatBytes(MAX_ENCODED_INPUT_BYTES)}.`,
+        canUnlock
+          ? `This text file is ${formatBytes(file.size)}, which exceeds the default tested limit of ${formatBytes(MAX_ENCODED_INPUT_BYTES)}. Enable Extended Large-File Mode (up to ${formatBytes(EXTENDED_MAX_ENCODED_INPUT_BYTES)}) in Advanced Settings to decode it on a 64-bit desktop browser.`
+          : `This text file is ${formatBytes(file.size)}, which exceeds the maximum input limit of ${formatBytes(limit)}.`,
       ),
     };
   }
@@ -156,7 +184,7 @@ export function validateTextFileForDecode(file: File): FileValidationResult {
   if (file.size > LARGE_FILE_WARNING_BYTES) {
     return {
       valid: true,
-      warning: `Large encoded file (${formatBytes(file.size)}). Processing will stream in a background worker without freezing the page.`,
+      warning: `Large encoded file (${formatBytes(file.size)}). Processing streams in a background worker in 16 MB Blob batches without freezing the page.`,
     };
   }
 
