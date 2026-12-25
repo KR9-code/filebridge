@@ -1001,20 +1001,56 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
             </div>
           </div>
 
-          {result.isPreviewTruncated && (
-            <div className="callout callout--info" role="note">
-              <InfoIcon size={17} />
-              <div>
-                Showing a partial preview to keep your browser fast. The full{' '}
-                <strong>{formatBytes(result.outputSizeBytes)}</strong> output is ready via{' '}
-                <strong>Download .txt</strong>.
+          {result.isPreviewTruncated && result.outputSizeBytes > CLIPBOARD_SOFT_LIMIT_BYTES ? (
+            <div className="callout callout--warning" role="note" data-testid="large-output-warning">
+              <AlertTriangleIcon size={18} />
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, width: '100%' }}>
+                <div>
+                  <div className="callout-title">
+                    Too large to copy as text ({formatBytes(result.outputSizeBytes)}) — save as .txt file
+                  </div>
+                  <div>
+                    Do not copy from the partial preview below (it is truncated and cannot be decoded). Click{' '}
+                    <strong>{result.isEncrypted ? 'Download Encrypted .txt' : 'Download .txt'}</strong> below, transfer the{' '}
+                    <code>.txt</code> file, then open the <strong>Text → File</strong> tab and click{' '}
+                    <strong>Import .txt</strong>.
+                  </div>
+                </div>
+                <div>
+                  <button
+                    type="button"
+                    className="btn btn--primary"
+                    onClick={handleDownloadTxt}
+                  >
+                    <DownloadIcon size={16} />
+                    <span>{result.isEncrypted ? 'Download Encrypted .txt' : 'Download .txt'}</span>
+                  </button>
+                </div>
               </div>
             </div>
+          ) : (
+            result.isPreviewTruncated && (
+              <div className="callout callout--info" role="note">
+                <InfoIcon size={17} />
+                <div>
+                  Showing a partial preview to keep your browser fast. Click <strong>Copy</strong> or{' '}
+                  <strong>{result.isEncrypted ? 'Download Encrypted .txt' : 'Download .txt'}</strong> for the full{' '}
+                  <strong>{formatBytes(result.outputSizeBytes)}</strong> output.
+                </div>
+              </div>
+            )
           )}
 
           <div className="editor-wrapper">
             <div className="editor-toolbar">
               <div className="editor-stats">
+                {result.isPreviewTruncated && (
+                  <span className="preview-only-badge">
+                    {result.outputSizeBytes > CLIPBOARD_SOFT_LIMIT_BYTES
+                      ? 'PARTIAL PREVIEW ONLY'
+                      : 'PARTIAL PREVIEW'}
+                  </span>
+                )}
                 <span>
                   {result.outputFormat === 'encrypted'
                     ? 'FILEBRIDGE/ENC/1 · AES-256-GCM'
@@ -1025,35 +1061,49 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
                 <span>{formatNumber(result.totalChars)} chars</span>
                 <span>{formatBytes(result.outputSizeBytes)}</span>
               </div>
-              <div className="btn-row" style={{ gap: 6 }}>
-                <button
-                  type="button"
-                  className="btn btn--secondary btn--sm"
-                  onClick={() => void handleCopyOutput()}
-                  disabled={result.isPreviewTruncated && result.outputSizeBytes > CLIPBOARD_SOFT_LIMIT_BYTES}
-                  title={
-                    result.outputSizeBytes > CLIPBOARD_SOFT_LIMIT_BYTES
-                      ? `Output exceeds ${formatBytes(CLIPBOARD_SOFT_LIMIT_BYTES)} clipboard limit — use Download .txt`
-                      : 'Copy full encoded output'
-                  }
-                >
-                  {copiedTarget === 'output' ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
-                  <span>{copiedTarget === 'output' ? 'Copied' : 'Copy'}</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn btn--primary btn--sm"
-                  onClick={handleDownloadTxt}
-                >
-                  <DownloadIcon size={14} />
-                  <span>{result.isEncrypted ? 'Download Encrypted .txt' : 'Download .txt'}</span>
-                </button>
-              </div>
+              {!(result.isPreviewTruncated && result.outputSizeBytes > CLIPBOARD_SOFT_LIMIT_BYTES) && (
+                <div className="btn-row" style={{ gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn--secondary btn--sm"
+                    onClick={() => void handleCopyOutput()}
+                    title="Copy full encoded output"
+                  >
+                    {copiedTarget === 'output' ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+                    <span>{copiedTarget === 'output' ? 'Copied' : 'Copy'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn--primary btn--sm"
+                    onClick={handleDownloadTxt}
+                  >
+                    <DownloadIcon size={14} />
+                    <span>{result.isEncrypted ? 'Download Encrypted .txt' : 'Download .txt'}</span>
+                  </button>
+                </div>
+              )}
             </div>
             <textarea
-              className="editor-textarea"
+              className={`editor-textarea${
+                result.isPreviewTruncated && result.outputSizeBytes > CLIPBOARD_SOFT_LIMIT_BYTES
+                  ? ' editor-textarea--preview'
+                  : ''
+              }`}
               readOnly
               value={result.previewText}
+              onCopy={(e) => {
+                if (!result.isPreviewTruncated) return;
+                e.preventDefault();
+                if (result.outputSizeBytes <= CLIPBOARD_SOFT_LIMIT_BYTES) {
+                  void handleCopyOutput();
+                } else {
+                  const dlLabel = result.isEncrypted ? 'Download Encrypted .txt' : 'Download .txt';
+                  onToast(
+                    'warning',
+                    `Preview is truncated and cannot be decoded. Click ${dlLabel} to save the full ${formatBytes(result.outputSizeBytes)} file, then use Import .txt on Text → File.`,
+                  );
+                }
+              }}
               aria-label="Encoded output text"
               data-testid="encode-output-textarea"
               spellCheck={false}

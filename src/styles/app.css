@@ -1317,6 +1317,28 @@ select {
   color: var(--text-muted);
 }
 
+.editor-textarea--preview {
+  min-height: 140px;
+  max-height: 240px;
+  color: var(--text-secondary);
+}
+
+.preview-only-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--status-warning-border);
+  background: var(--status-warning-bg);
+  color: var(--status-warning);
+  font-family: var(--font-sans);
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
 @media (max-width: 640px) {
   .dropzone-actions {
     width: 100%;

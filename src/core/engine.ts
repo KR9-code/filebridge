@@ -28,6 +28,10 @@ import {
   startsWithEncryptedPackageMarker,
   validateEncryptedPackageFooter,
 } from './encryptedFormat';
+import {
+  TRUNCATED_PREVIEW_ERROR_MESSAGE,
+  containsTruncatedPreviewNotice,
+} from './detect';
 import { detectFileType, hasBinaryControlBytes } from './fileType';
 import {
   PAYLOAD_END,
@@ -107,14 +111,58 @@ async function buildPreviewText(
     return { previewText, isPreviewTruncated: false, totalChars: previewText.length };
   }
 
-  const headLen = 120_000;
-  const tailLen = 40_000;
+  // Head-only preview: NEVER append the closing footer on a truncated preview so it
+  // cannot be mistaken for a complete package if someone copies the textarea.
+  const headLen = Math.min(outputSizeBytes, 8_000);
   const headText = UTF8_DECODER.decode(await readBlobChunk(outputBlob, 0, headLen));
-  const tailText = UTF8_DECODER.decode(
-    await readBlobChunk(outputBlob, outputSizeBytes - tailLen, outputSizeBytes),
-  );
-  const previewText = `${headText}\n\n... [Preview truncated — full ${outputSizeBytes.toLocaleString('en-US')} bytes available via Download .txt] ...\n\n${tailText}`;
+  const previewText = `${headText}\n\n... [Preview truncated: showing first ${headLen.toLocaleString('en-US')} of ${outputSizeBytes.toLocaleString('en-US')} bytes. Do NOT copy this preview - click Download .txt to save the complete file.] ...`;
   return { previewText, isPreviewTruncated: true, totalChars: outputSizeBytes };
+}
+
+function isBase64OrWhitespaceByte(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    (code >= 48 && code <= 57) || // 0-9
+    code === 43 || // '+'
+    code === 47 || // '/'
+    code === 45 || // '-'
+    code === 95 || // '_'
+    code === 61 || // '='
+    code === 32 || // ' '
+    code === 9 || // '\t'
+    code === 10 || // '\n'
+    code === 13 // '\r'
+  );
+}
+
+/**
+ * Provides clear positional diagnostics when a payload chunk fails Base64 decoding,
+ * explicitly detecting pasted FileBridge truncated previews before blaming a single character.
+ */
+function diagnoseInvalidPayloadChunk(chunkBytes: Uint8Array, originalError: unknown): never {
+  const chunkText = UTF8_DECODER.decode(chunkBytes);
+  if (containsTruncatedPreviewNotice(chunkText)) {
+    throw new FileBridgeError('MALFORMED_PACKAGE', TRUNCATED_PREVIEW_ERROR_MESSAGE);
+  }
+
+  for (let i = 0; i < chunkBytes.byteLength; i += 1) {
+    const code = chunkBytes[i]!;
+    if (!isBase64OrWhitespaceByte(code)) {
+      if (code > 127) {
+        const badChar = UTF8_DECODER.decode(
+          chunkBytes.subarray(i, Math.min(i + 4, chunkBytes.byteLength)),
+        );
+        throw new FileBridgeError(
+          'INVALID_BASE64',
+          `Invalid non-Base64 character '${badChar.charAt(0)}' found in payload.`,
+        );
+      }
+      break;
+    }
+  }
+
+  throw originalError;
 }
 
 function validateInnerEncryptedManifest(raw: unknown): FileBridgePackageMetadataV1 {
@@ -408,7 +456,10 @@ async function decodeEncryptedPackageEngine(
   // Fast pre-KDF payload sanity check so obviously corrupted non-Base64 text fails before running Argon2id
   const probeLen = Math.min(payloadEndByte - payloadStartByte, 64);
   const probeBytes = await readBlobChunk(inputBlob, payloadStartByte, payloadStartByte + probeLen);
-  const probeText = ASCII_DECODER.decode(probeBytes);
+  const probeText = UTF8_DECODER.decode(probeBytes);
+  if (containsTruncatedPreviewNotice(probeText)) {
+    throw new FileBridgeError('MALFORMED_PACKAGE', TRUNCATED_PREVIEW_ERROR_MESSAGE);
+  }
   if (!/^[A-Za-z0-9+/=\s]+$/.test(probeText)) {
     throw new FileBridgeError(
       'INVALID_BASE64',
@@ -525,15 +576,6 @@ async function decodeEncryptedPackageEngine(
 
       assertNotCancelled(isCancelled);
 
-      for (let i = 0; i < chunkBytes.byteLength; i += 1) {
-        if (chunkBytes[i]! > 127) {
-          throw new FileBridgeError(
-            'INVALID_BASE64',
-            'Encrypted payload contains invalid non-ASCII characters.',
-          );
-        }
-      }
-
       if (chunkBytes.byteLength >= ENC_PAYLOAD_END.length) {
         const probe = ASCII_DECODER.decode(chunkBytes);
         if (probe.includes(ENC_PAYLOAD_END)) {
@@ -544,7 +586,12 @@ async function decodeEncryptedPackageEngine(
         }
       }
 
-      const decodedBytes = b64Decoder.pushBytes(chunkBytes);
+      let decodedBytes: Uint8Array;
+      try {
+        decodedBytes = b64Decoder.pushBytes(chunkBytes);
+      } catch (err) {
+        diagnoseInvalidPayloadChunk(chunkBytes, err);
+      }
       const frames = frameParser.push(decodedBytes);
       for (const frame of frames) {
         await processFrame(frame);
@@ -907,26 +954,7 @@ async function encodeStandardOrXorEngine(
     }
 
     const outputSizeBytes = outputBlob.size;
-
-    // Build preview text safely without ever allocating a giant string for huge files
-    let previewText: string;
-    let isPreviewTruncated = false;
-
-    if (outputSizeBytes <= TEXT_PREVIEW_LIMIT_CHARS) {
-      previewText = await outputBlob.text();
-    } else {
-      isPreviewTruncated = true;
-      const headLen = 120_000;
-      const tailLen = 40_000;
-      const headText = UTF8_DECODER.decode(await readBlobChunk(outputBlob, 0, headLen));
-      const tailText = UTF8_DECODER.decode(
-        await readBlobChunk(outputBlob, outputSizeBytes - tailLen, outputSizeBytes),
-      );
-      previewText = `${headText}\n\n... [Preview truncated — full ${outputSizeBytes.toLocaleString('en-US')} bytes available via Download .txt] ...\n\n${tailText}`;
-    }
-
-    // Approximate char count accurately (ASCII payload + UTF-8 metadata header)
-    const totalChars = isPreviewTruncated ? outputSizeBytes : previewText.length;
+    const { previewText, isPreviewTruncated, totalChars } = await buildPreviewText(outputBlob);
 
     const baseName = sanitizedFilename.replace(/\.[^.]+$/, '') || sanitizedFilename;
     const suffix = outputFormat === 'package' ? '.filebridge.txt' : '.base64.txt';
@@ -970,12 +998,25 @@ export async function decodeTextEngine(
   const { input, xorKey, manualFilename, expectedSha256 } = options;
   const { onProgress, isCancelled } = callbacks;
 
-  const inputBlob: Blob =
+  const rawInputBlob: Blob =
     typeof input === 'string'
       ? new Blob([UTF8_ENCODER.encode(input)], { type: 'text/plain;charset=utf-8' })
       : input;
 
-  const totalInputBytes = inputBlob.size;
+  if (rawInputBlob.size === 0) {
+    throw new FileBridgeError('EMPTY_INPUT', 'Paste encoded text or upload a .txt file to decode.');
+  }
+
+  // Strip optional leading UTF-8 BOM (0xEF 0xBB 0xBF) written by some Windows editors
+  let effectiveBlob = rawInputBlob;
+  if (rawInputBlob.size >= 3) {
+    const bom = await readBlobChunk(rawInputBlob, 0, 3);
+    if (bom[0] === 0xef && bom[1] === 0xbb && bom[2] === 0xbf) {
+      effectiveBlob = rawInputBlob.slice(3);
+    }
+  }
+
+  const totalInputBytes = effectiveBlob.size;
   if (totalInputBytes === 0) {
     throw new FileBridgeError('EMPTY_INPUT', 'Paste encoded text or upload a .txt file to decode.');
   }
@@ -994,7 +1035,7 @@ export async function decodeTextEngine(
 
   // Read small head sample to detect format without loading huge input into a JS string
   const headSampleLen = Math.min(totalInputBytes, 32 * 1024);
-  const headBytes = await readBlobChunk(inputBlob, 0, headSampleLen);
+  const headBytes = await readBlobChunk(effectiveBlob, 0, headSampleLen);
   let headText: string;
   try {
     headText = UTF8_FATAL_DECODER.decode(headBytes);
@@ -1009,10 +1050,14 @@ export async function decodeTextEngine(
     throw new FileBridgeError('EMPTY_INPUT', 'Input contains only whitespace and no encoded data.');
   }
 
+  if (containsTruncatedPreviewNotice(headText)) {
+    throw new FileBridgeError('MALFORMED_PACKAGE', TRUNCATED_PREVIEW_ERROR_MESSAGE);
+  }
+
   // Handle encrypted FILEBRIDGE/ENC/1 packages first (must precede plain FILEBRIDGE/ check)
   if (startsWithEncryptedPackageMarker(headText)) {
     return decodeEncryptedPackageEngine(
-      inputBlob,
+      effectiveBlob,
       headText,
       totalInputBytes,
       options,
@@ -1065,7 +1110,7 @@ export async function decodeTextEngine(
     // Inspect tail slice to locate and validate footer markers
     const tailLen = Math.min(totalInputBytes - payloadStartByte, 4096);
     const tailStartByte = totalInputBytes - tailLen;
-    const tailBytes = await readBlobChunk(inputBlob, tailStartByte, totalInputBytes);
+    const tailBytes = await readBlobChunk(effectiveBlob, tailStartByte, totalInputBytes);
     let tailText: string;
     try {
       tailText = UTF8_FATAL_DECODER.decode(tailBytes);
@@ -1143,23 +1188,9 @@ export async function decodeTextEngine(
       assertNotCancelled(isCancelled);
 
       const end = Math.min(offset + DECODE_CHUNK_BYTES, payloadEndByte);
-      const chunkBytes = await readBlobChunk(inputBlob, offset, end);
+      const chunkBytes = await readBlobChunk(effectiveBlob, offset, end);
 
       assertNotCancelled(isCancelled);
-
-      // Strictly reject non-ASCII bytes in Base64 payload before decoding
-      for (let i = 0; i < chunkBytes.byteLength; i += 1) {
-        if (chunkBytes[i]! > 127) {
-          // Decode a tiny context slice to report a readable character
-          const badChar = UTF8_DECODER.decode(
-            chunkBytes.subarray(i, Math.min(i + 4, chunkBytes.byteLength)),
-          );
-          throw new FileBridgeError(
-            'INVALID_BASE64',
-            `Invalid non-Base64 character '${badChar.charAt(0)}' found in payload.`,
-          );
-        }
-      }
 
       // Check for unexpected extra armor markers embedded inside a package payload
       if (sourceFormat === 'filebridge-package' && chunkBytes.byteLength >= PAYLOAD_END.length) {
@@ -1172,7 +1203,12 @@ export async function decodeTextEngine(
         }
       }
 
-      const decoded = decoder.pushBytes(chunkBytes);
+      let decoded: Uint8Array;
+      try {
+        decoded = decoder.pushBytes(chunkBytes);
+      } catch (err) {
+        diagnoseInvalidPayloadChunk(chunkBytes, err);
+      }
       if (decoded.byteLength > 0) {
         if (keyBytes) {
           xorTransformInPlace(decoded, keyBytes, reconstructedSizeBytes);

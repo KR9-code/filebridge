@@ -1,5 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { detectInputFormat } from '../core/detect';
+import {
+  TRUNCATED_PREVIEW_ERROR_MESSAGE,
+  containsTruncatedPreviewNotice,
+  detectInputFormat,
+} from '../core/detect';
 import { formatBytes, formatDuration, formatNumber } from '../core/format';
 import { extractExtension, sanitizeFilename } from '../core/sanitize';
 import {
@@ -8,7 +12,6 @@ import {
   FileBridgeError,
   MAX_ENCODED_INPUT_BYTES,
   MAX_ZIP_UNCOMPRESSED_BYTES,
-  TEXT_INPUT_PREVIEW_LIMIT_BYTES,
   type DecodeResult,
   type ProgressUpdate,
 } from '../core/types';
@@ -123,8 +126,19 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
     };
   }, [result, allowExtendedSize]);
 
-  // Detect format rapidly from header sample (never scans entire huge file)
+  // Detect format rapidly from header sample (never scans entire huge file).
+  // Check full pastedText (not loadedPreview) for truncated preview notices.
   const detection = useMemo(() => {
+    if (!loadedFile && pastedText.length > 0 && containsTruncatedPreviewNotice(pastedText)) {
+      return {
+        kind: 'invalid' as const,
+        label: 'Truncated preview pasted',
+        requiresXorKey: false,
+        requiresPassword: false,
+        errorCode: 'MALFORMED_PACKAGE' as const,
+        errorMessage: TRUNCATED_PREVIEW_ERROR_MESSAGE,
+      };
+    }
     const sample = loadedFile ? loadedSample : pastedText.slice(0, 32_768);
     return detectInputFormat(sample);
   }, [loadedFile, loadedSample, pastedText]);
@@ -159,16 +173,17 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
     setPendingLargeTextFile(null);
 
     try {
+      const decodePreviewCap = 16 * 1024;
       const sampleEnd = Math.min(file.size, 32 * 1024);
-      const previewEnd = Math.min(file.size, TEXT_INPUT_PREVIEW_LIMIT_BYTES);
+      const previewEnd = Math.min(file.size, decodePreviewCap);
       const sampleText = await file.slice(0, sampleEnd).text();
       const previewText = await file.slice(0, previewEnd).text();
 
       setLoadedFile(file);
       setLoadedSample(sampleText);
       setLoadedPreview(
-        file.size > TEXT_INPUT_PREVIEW_LIMIT_BYTES
-          ? `${previewText}\n\n... [Preview truncated — full ${formatBytes(file.size)} file will be decoded directly] ...`
+        file.size > decodePreviewCap
+          ? `${previewText}\n\n... [Preview truncated: showing first ${formatBytes(previewEnd)} of ${formatBytes(file.size)}. The full .txt file streams directly when you click Decode.] ...`
           : previewText,
       );
       setPastedText('');
@@ -216,6 +231,12 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
       const msg = 'Paste encoded text or upload a .txt file first.';
       setError(msg);
       onToast('warning', msg);
+      return;
+    }
+
+    if (!loadedFile && containsTruncatedPreviewNotice(pastedText)) {
+      setError(TRUNCATED_PREVIEW_ERROR_MESSAGE);
+      onToast('error', TRUNCATED_PREVIEW_ERROR_MESSAGE);
       return;
     }
 
@@ -487,8 +508,26 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
         </span>
       </div>
 
-      {/* Large monospace textarea */}
-      <div className="editor-wrapper">
+      {/* Large monospace textarea (also accepts dropping a .txt file directly) */}
+      <div
+        className="editor-wrapper"
+        onDragOver={(e) => {
+          if (e.dataTransfer.types.includes('Files')) {
+            e.preventDefault();
+            setIsDragging(true);
+          }
+        }}
+        onDragLeave={() => setIsDragging(false)}
+        onDrop={(e) => {
+          if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+            e.preventDefault();
+            e.stopPropagation();
+            setIsDragging(false);
+            const file = e.dataTransfer.files[0];
+            void handleLoadTextFile(file);
+          }
+        }}
+      >
         <div className="editor-toolbar">
           <div className={badgeClass} data-testid="detect-badge">
             <span>{detection.label}</span>
@@ -508,6 +547,15 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
           placeholder="Paste a FILEBRIDGE/ENC/1 encrypted package, FILEBRIDGE/1 package, raw Base64, Base64URL, or Data URI here…"
           value={loadedFile ? loadedPreview : pastedText}
           readOnly={loadedFile !== null}
+          onCopy={(e) => {
+            if (loadedFile && loadedFile.size > 16 * 1024) {
+              e.preventDefault();
+              onToast(
+                'warning',
+                'Preview is truncated — use the .txt file itself instead of copying from the preview box.',
+              );
+            }
+          }}
           onChange={(e) => {
             setPastedText(e.target.value);
             setError(null);

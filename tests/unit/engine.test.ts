@@ -339,4 +339,76 @@ describe('FileBridge conversion engine (byte-for-byte verification)', () => {
       ),
     ).rejects.toSatisfy((err: unknown) => err instanceof FileBridgeError && err.code === 'CANCELLED');
   });
+
+  it('prevents truncated previews from impersonating full packages and strips UTF-8 BOMs', async () => {
+    // 1. Large enough to exceed TEXT_PREVIEW_LIMIT_CHARS (200,000 chars)
+    const size = 200 * 1024;
+    const data = new Uint8Array(size);
+    for (let i = 0; i < size; i += 1) data[i] = (i * 37 + 13) & 0xff;
+
+    const encoded = await encodeFileEngine({
+      file: new Blob([data], { type: 'application/x-msdownload' }),
+      filename: 'Antigravity-x64.exe',
+      mimeType: 'application/x-msdownload',
+      outputFormat: 'package',
+      useXor: false,
+    });
+
+    expect(encoded.isPreviewTruncated).toBe(true);
+    expect(encoded.previewText).toContain('Preview truncated');
+    expect(encoded.previewText).not.toContain('—');
+    expect(encoded.previewText).not.toContain('-----END PAYLOAD-----');
+    expect(encoded.previewText).not.toContain('-----END FILEBRIDGE PACKAGE-----');
+
+    // Decoding the new truncated preview fails with helpful MALFORMED_PACKAGE message
+    await expect(decodeTextEngine({ input: encoded.previewText })).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof FileBridgeError &&
+        err.code === 'MALFORMED_PACKAGE' &&
+        /truncated preview/i.test(err.message) &&
+        /Download \.txt/i.test(err.message) &&
+        !err.message.includes("character '—'"),
+    );
+
+    // 2. Exact repro of legacy truncated preview (with em-dash + real closing footer)
+    const fullText = await encoded.blob.text();
+    const headPart = fullText.slice(0, 120_000);
+    const tailPart = fullText.slice(fullText.length - 40_000);
+    const legacyTruncated = `${headPart}\n\n... [Preview truncated — full 264,741,248 bytes available via Download .txt] ...\n\n${tailPart}`;
+
+    const detectedLegacy = detectInputFormat(legacyTruncated);
+    expect(detectedLegacy.kind).toBe('invalid');
+    expect(detectedLegacy.errorCode).toBe('MALFORMED_PACKAGE');
+    expect(detectedLegacy.errorMessage).toMatch(/truncated preview/i);
+
+    await expect(decodeTextEngine({ input: legacyTruncated })).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof FileBridgeError &&
+        err.code === 'MALFORMED_PACKAGE' &&
+        /truncated preview/i.test(err.message) &&
+        /Download \.txt/i.test(err.message) &&
+        !err.message.includes("character '—'"),
+    );
+
+    // 3. UTF-8 BOM-prefixed FILEBRIDGE/1 package and raw Base64 decode cleanly byte-for-byte
+    const smallBytes = makePdfFixture();
+    const smallEnc = await encodeFileEngine({
+      file: new Blob([smallBytes as BlobPart], { type: 'application/pdf' }),
+      filename: 'bom.pdf',
+      mimeType: 'application/pdf',
+      outputFormat: 'package',
+      useXor: false,
+    });
+    const bom = new Uint8Array([0xef, 0xbb, 0xbf]);
+    const bomPkg = new Blob([bom, smallEnc.blob], { type: 'text/plain;charset=utf-8' });
+    const bomDecoded = await decodeTextEngine({ input: bomPkg });
+    expect(bomDecoded.integrityStatus).toBe('verified');
+    expect(bomDecoded.filename).toBe('bom.pdf');
+    assertBytesEqual(await blobToBytes(bomDecoded.blob!), smallBytes);
+
+    const bomRaw = new Blob([bom, encodeBase64(smallBytes)], { type: 'text/plain;charset=utf-8' });
+    const bomRawDecoded = await decodeTextEngine({ input: bomRaw });
+    expect(bomRawDecoded.extension).toBe('.pdf');
+    assertBytesEqual(await blobToBytes(bomRawDecoded.blob!), smallBytes);
+  });
 });

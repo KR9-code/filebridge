@@ -10,6 +10,18 @@ import { sanitizeMimeType, suggestExtensionFromMime } from './sanitize';
 import { FileBridgeError, type DetectedInput } from './types';
 
 const SAMPLE_BASE64_CHARS_REGEX = /^[A-Za-z0-9+/=_\-\s]+$/;
+const TRUNCATED_PREVIEW_REGEX = /\[\s*Preview truncated\b/i;
+
+export const TRUNCATED_PREVIEW_ERROR_MESSAGE =
+  'This input is a truncated preview, not the full encoded file. Large files cannot be copied from the preview box — click "Download .txt" on the File → Text tab, then use "Import .txt" here.';
+
+/**
+ * Detects whether pasted text contains FileBridge's own truncated preview placeholder
+ * (including legacy outputs that showed a closing footer after the notice).
+ */
+export function containsTruncatedPreviewNotice(text: string): boolean {
+  return TRUNCATED_PREVIEW_REGEX.test(text);
+}
 
 /**
  * Fast, non-blocking format detection from a header sample of up to 16–32 KB.
@@ -22,6 +34,17 @@ export function detectInputFormat(sampleText: string): DetectedInput {
       label: 'Waiting for input',
       requiresXorKey: false,
       requiresPassword: false,
+    };
+  }
+
+  if (containsTruncatedPreviewNotice(sampleText)) {
+    return {
+      kind: 'invalid',
+      label: 'Truncated preview pasted',
+      requiresXorKey: false,
+      requiresPassword: false,
+      errorCode: 'MALFORMED_PACKAGE',
+      errorMessage: TRUNCATED_PREVIEW_ERROR_MESSAGE,
     };
   }
 

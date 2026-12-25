@@ -786,7 +786,7 @@ test.describe('FileBridge production E2E (real Chrome)', () => {
     }
   });
 
-  test('streams 200 MiB binary file through FILEBRIDGE/1 and FILEBRIDGE/ENC/1 in real Chrome with Blob spooling', async ({
+  test('streams exact 187 MB Antigravity-x64.exe and 200 MiB encrypted file in real Chrome with Blob spooling and blocks truncated preview copies', async ({
     page,
   }) => {
     test.setTimeout(120_000);
@@ -800,7 +800,7 @@ test.describe('FileBridge production E2E (real Chrome)', () => {
 
     await page.goto('/');
 
-    // Intercept Blob downloads in-page so 270 MiB outputs never hit Playwright CDP/disk IPC caps
+    // Intercept Blob downloads in-page so 250-270 MiB outputs never hit Playwright CDP/disk IPC caps
     await page.evaluate(() => {
       const w = window as unknown as Record<string, unknown>;
       const origCreateObjectURL = URL.createObjectURL.bind(URL);
@@ -824,7 +824,17 @@ test.describe('FileBridge production E2E (real Chrome)', () => {
       };
     });
 
-    const run200MiBRoundTrip = async (encrypted: boolean) => {
+    const runLargeRoundTrip = async (params: {
+      encrypted: boolean;
+      filename: string;
+      mimeType: string;
+      exactBytes: number;
+      minEncodedBytes: number;
+      checkTruncatedCopyGuard?: boolean;
+    }) => {
+      const { encrypted, filename, mimeType, exactBytes, minEncodedBytes, checkTruncatedCopyGuard } =
+        params;
+
       await page.getByRole('tab', { name: /File.*Text/i }).click();
       if (encrypted) {
         await page.getByRole('radio', { name: /Encrypted Package/i }).click();
@@ -832,26 +842,32 @@ test.describe('FileBridge production E2E (real Chrome)', () => {
         await page.getByRole('radio', { name: /FileBridge Package/i }).click();
       }
 
-      // Attach a zero-copy 200 MiB synthetic File (200 x shared 1 MiB chunk)
-      await page.evaluate((isEnc) => {
-        const unit = new Uint8Array(1024 * 1024);
-        for (let i = 0; i < unit.length; i += 4096) {
-          unit[i] = (i >>> 12) & 0xff;
-          unit[i + 1] = isEnc ? 0xa5 : 0x5a;
-        }
-        const file = new File(
-          Array.from({ length: 200 }, () => unit),
-          isEnc ? 'video-200mb-enc.bin' : 'video-200mb.bin',
-          { type: 'application/octet-stream' },
-        );
-        const input = document.querySelector(
-          '[data-testid="encode-file-input"]',
-        ) as HTMLInputElement;
-        const dt = new DataTransfer();
-        dt.items.add(file);
-        input.files = dt.files;
-        input.dispatchEvent(new Event('change', { bubbles: true }));
-      }, encrypted);
+      // Attach a zero-copy synthetic File matching the exact target byte length
+      await page.evaluate(
+        ({ isEnc, targetName, targetMime, targetSize }) => {
+          const unitSize = 1024 * 1024;
+          const unit = new Uint8Array(unitSize);
+          for (let i = 0; i < unit.length; i += 4096) {
+            unit[i] = (i >>> 12) & 0xff;
+            unit[i + 1] = isEnc ? 0xa5 : 0x5a;
+          }
+          const fullChunks = Math.floor(targetSize / unitSize);
+          const rem = targetSize % unitSize;
+          const parts: Uint8Array[] = Array.from({ length: fullChunks }, () => unit);
+          if (rem > 0) {
+            parts.push(unit.subarray(0, rem));
+          }
+          const file = new File(parts as BlobPart[], targetName, { type: targetMime });
+          const input = document.querySelector(
+            '[data-testid="encode-file-input"]',
+          ) as HTMLInputElement;
+          const dt = new DataTransfer();
+          dt.items.add(file);
+          input.files = dt.files;
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+        },
+        { isEnc: encrypted, targetName: filename, targetMime: mimeType, targetSize: exactBytes },
+      );
 
       if (encrypted) {
         await page.getByTestId('encode-password-input').fill('Large-File-Pass-2026!');
@@ -884,13 +900,36 @@ test.describe('FileBridge production E2E (real Chrome)', () => {
       expect(rafTicks).toBeGreaterThan(2);
 
       await expect(page.getByTestId('encode-output-textarea')).toBeVisible({ timeout: 45_000 });
+      await expect(page.getByTestId('large-output-warning')).toBeVisible();
+      await expect(
+        page.locator('.editor-wrapper').getByRole('button', { name: /^Copy$/i }),
+      ).toHaveCount(0);
+
       const previewVal = await page.getByTestId('encode-output-textarea').inputValue();
       expect(previewVal).toContain('Preview truncated');
+      expect(previewVal).not.toContain('—');
+      expect(previewVal).not.toContain('-----END FILEBRIDGE PACKAGE-----');
+      expect(previewVal).not.toContain('-----END FILEBRIDGE ENCRYPTED PACKAGE-----');
+
+      if (checkTruncatedCopyGuard) {
+        const copyPrevented = await page.evaluate(() => {
+          const el = document.querySelector(
+            '[data-testid="encode-output-textarea"]',
+          ) as HTMLTextAreaElement;
+          const ev = new ClipboardEvent('copy', { cancelable: true, bubbles: true });
+          el.dispatchEvent(ev);
+          return ev.defaultPrevented;
+        });
+        expect(copyPrevented).toBe(true);
+        await expect(
+          page.getByText(/Preview is truncated and cannot be decoded/i).first(),
+        ).toBeVisible();
+      }
 
       const expectedSha256 = (await page.getByTestId('encode-sha256').textContent())?.trim();
       expect(expectedSha256).toMatch(/^[0-9a-f]{64}$/);
 
-      // Trigger download capture of the ~270 MiB encoded .txt Blob
+      // Trigger download capture of the full encoded .txt Blob (unique button)
       await page
         .getByRole('button', { name: encrypted ? /Download Encrypted \.txt/i : /Download \.txt/i })
         .click();
@@ -899,10 +938,21 @@ test.describe('FileBridge production E2E (real Chrome)', () => {
         const w = window as unknown as { __lastDownload: { name: string; blob: Blob | null } };
         return w.__lastDownload?.blob?.size ?? 0;
       });
-      expect(encBlobSize).toBeGreaterThan(260 * 1024 * 1024);
+      expect(encBlobSize).toBeGreaterThan(minEncodedBytes);
 
-      // Feed captured encoded Blob directly into Workspace B
       await page.getByRole('tab', { name: /Text.*File/i }).click();
+
+      // Verify pasting a legacy truncated preview (with em-dash + real footer) shows clear guidance
+      if (checkTruncatedCopyGuard) {
+        const legacyRepro = `${previewVal}\n\n... [Preview truncated — full 264,741,248 bytes available via Download .txt] ...\n\n-----END PAYLOAD-----\n-----END FILEBRIDGE PACKAGE-----\n`;
+        await page.getByTestId('decode-input-textarea').fill(legacyRepro);
+        await expect(page.getByTestId('detect-badge')).toContainText(/Truncated preview/i);
+        await expect(page.getByText(/click "Download \.txt"/i)).toBeVisible();
+        await expect(page.getByText(/character '—'/)).toHaveCount(0);
+        await page.getByRole('button', { name: /^Clear$/i }).first().click();
+      }
+
+      // Feed captured full encoded Blob directly into Workspace B
       await page.evaluate(() => {
         const w = window as unknown as {
           __lastDownload: { name: string; blob: Blob };
@@ -949,8 +999,22 @@ test.describe('FileBridge production E2E (real Chrome)', () => {
       });
     };
 
-    await run200MiBRoundTrip(false);
-    await run200MiBRoundTrip(true);
+    await runLargeRoundTrip({
+      encrypted: false,
+      filename: 'Antigravity-x64.exe',
+      mimeType: 'application/x-msdownload',
+      exactBytes: 195_979_688,
+      minEncodedBytes: 250 * 1024 * 1024,
+      checkTruncatedCopyGuard: true,
+    });
+
+    await runLargeRoundTrip({
+      encrypted: true,
+      filename: 'video-200mb-enc.bin',
+      mimeType: 'application/octet-stream',
+      exactBytes: 200 * 1024 * 1024,
+      minEncodedBytes: 260 * 1024 * 1024,
+    });
 
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
