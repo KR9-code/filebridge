@@ -106,7 +106,7 @@ npm run test:e2e
    - In non-encrypted modes, optionally enable **XOR + Base64 mode** (obfuscation only, NOT encryption).
    - Toggle 76-character line wrapping.
 6. Click **Convert to Text** / **Convert Folder to Text** (or **Encrypt & Convert to Text** / **Encrypt Folder to Text**).
-7. Use **Copy** (outputs up to 10 MiB) or **Download .txt** (for encrypted packages, downloads as `filebridge-encrypted-<id>.txt` so even the `.txt` filename does not reveal the original filename or folder name).
+7. Use **Copy** (supports outputs up to **500 MiB** via Blob `ClipboardItem`, e.g. ~370 MB binary files — even `Ctrl+A` → `Ctrl+C` inside a truncated preview copies the full payload!) or **Download .txt** (for encrypted packages, downloads as `filebridge-encrypted-<id>.txt` so even the `.txt` filename does not reveal the original filename or folder name).
 
 ### Workspace B: Text → File / Folder
 
@@ -358,7 +358,7 @@ Optional fields:
 | Extended Large-File Mode *(opt-in, experimental)* | **768 MiB** binary / **1080 MiB** (~1.05 GiB) text | Available in **Advanced Settings** (or 1-click unlock when selecting a file above 512 MiB). Recommended in a fresh tab on 64-bit desktop browsers with sufficient RAM and free temp disk space. |
 | Large-file notice | **50 MiB** | Displays a notice recommending `.txt` download over clipboard copy. |
 | Text editor preview cap | **200,000 chars** | Prevents DOM freezes when encoding/decoding large files. Full content is always preserved in the downloadable Blob. |
-| Clipboard copy soft cap | **10 MiB** | Prevents browser clipboard hangs; use **Download .txt** for larger outputs. |
+| Clipboard copy / paste cap | **500 MiB** encoded text (~370 MiB binary) | Uses Blob `ClipboardItem` writes/reads and streaming `onPaste` → `File` interception (inputs > 64 KiB never freeze the textarea). Above 500 MiB, Chrome throws `DataError` — use **Download .txt** / **Import .txt**. |
 
 ### Blob-Spooling Architecture
 

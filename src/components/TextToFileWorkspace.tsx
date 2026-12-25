@@ -12,6 +12,7 @@ import {
   FileBridgeError,
   MAX_ENCODED_INPUT_BYTES,
   MAX_ZIP_UNCOMPRESSED_BYTES,
+  PASTE_AS_FILE_THRESHOLD_BYTES,
   type DecodeResult,
   type ProgressUpdate,
 } from '../core/types';
@@ -22,7 +23,7 @@ import {
   type ZipArchiveInspection,
   type ZipEntryInfo,
 } from '../core/zipArchive';
-import { copyTextToClipboard } from '../services/clipboardService';
+import { copyTextToClipboard, readFromClipboard } from '../services/clipboardService';
 import { revokeAllObjectUrls, triggerBlobDownload } from '../services/downloadManager';
 import { validateTextFileForDecode } from '../services/fileValidator';
 import { extractZipToDirectory, hasDirectoryPickerSupport } from '../services/folderService';
@@ -34,6 +35,7 @@ import {
   ArrowRightIcon,
   CheckCircleIcon,
   ChevronDownIcon,
+  ClipboardIcon,
   DownloadIcon,
   EyeIcon,
   EyeOffIcon,
@@ -82,6 +84,7 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
   const [zipInspection, setZipInspection] = useState<ZipArchiveInspection | null>(null);
   const [showAllZipEntries, setShowAllZipEntries] = useState(false);
   const [isExtractingFolder, setIsExtractingFolder] = useState(false);
+  const [isPasting, setIsPasting] = useState(false);
   const [copiedHash, setCopiedHash] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -159,6 +162,7 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
   const handleLoadTextFile = async (
     file: File | null | undefined,
     extendedOverride = allowExtendedSize,
+    sourceLabel?: 'clipboard',
   ) => {
     if (!file) return;
 
@@ -177,19 +181,39 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
       const sampleEnd = Math.min(file.size, 32 * 1024);
       const previewEnd = Math.min(file.size, decodePreviewCap);
       const sampleText = await file.slice(0, sampleEnd).text();
+
+      if (sourceLabel === 'clipboard') {
+        const checkText = file.size <= 512 * 1024 ? await file.text() : sampleText;
+        if (containsTruncatedPreviewNotice(checkText)) {
+          setLoadedFile(null);
+          setLoadedSample('');
+          setLoadedPreview('');
+          setError(TRUNCATED_PREVIEW_ERROR_MESSAGE);
+          onToast('error', TRUNCATED_PREVIEW_ERROR_MESSAGE);
+          return;
+        }
+      }
+
       const previewText = await file.slice(0, previewEnd).text();
 
       setLoadedFile(file);
       setLoadedSample(sampleText);
       setLoadedPreview(
         file.size > decodePreviewCap
-          ? `${previewText}\n\n... [Preview truncated: showing first ${formatBytes(previewEnd)} of ${formatBytes(file.size)}. The full .txt file streams directly when you click Decode.] ...`
+          ? `${previewText}\n\n... [Preview truncated: showing first ${formatBytes(previewEnd)} of ${formatBytes(file.size)}. The full ${
+              sourceLabel === 'clipboard' ? 'pasted payload' : '.txt file'
+            } streams directly when you click Decode.] ...`
           : previewText,
       );
       setPastedText('');
       setResult(null);
       setError(null);
-      onToast('info', `Loaded "${file.name}" (${formatBytes(file.size)}).`);
+      onToast(
+        'info',
+        sourceLabel === 'clipboard'
+          ? `Pasted ${formatBytes(file.size)} from clipboard — ready to decode.`
+          : `Loaded "${file.name}" (${formatBytes(file.size)}).`,
+      );
       if (validation.warning) {
         onToast('warning', validation.warning);
       }
@@ -197,6 +221,45 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
       const msg = 'Unable to read the selected text file.';
       setError(msg);
       onToast('error', msg);
+    }
+  };
+
+  const handlePasteFromClipboard = async () => {
+    if (isPasting || isProcessing) return;
+    setIsPasting(true);
+    try {
+      const clip = await readFromClipboard();
+      if (clip.kind === 'file') {
+        await handleLoadTextFile(clip.file, allowExtendedSize, 'clipboard');
+      } else {
+        if (containsTruncatedPreviewNotice(clip.text)) {
+          setLoadedFile(null);
+          setLoadedSample('');
+          setLoadedPreview('');
+          setPastedText(clip.text);
+          setError(TRUNCATED_PREVIEW_ERROR_MESSAGE);
+          onToast('error', TRUNCATED_PREVIEW_ERROR_MESSAGE);
+          return;
+        }
+        setLoadedFile(null);
+        setLoadedSample('');
+        setLoadedPreview('');
+        setPastedText(clip.text);
+        setError(null);
+        setResult(null);
+        onToast(
+          'info',
+          `Pasted ${formatNumber(clip.text.length)} characters from clipboard.`,
+        );
+      }
+    } catch (err) {
+      const message =
+        err instanceof FileBridgeError
+          ? err.message
+          : 'Unable to read clipboard. Click inside the text box and press Ctrl+V (or Cmd+V).';
+      onToast('error', message);
+    } finally {
+      setIsPasting(false);
     }
   };
 
@@ -534,6 +597,17 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
           </div>
           <div className="editor-stats">
             <span>{formatNumber(effectiveCharCount)} {loadedFile ? 'bytes' : 'chars'}</span>
+            <button
+              type="button"
+              className="btn btn--ghost btn--sm"
+              disabled={isPasting || isProcessing}
+              onClick={() => void handlePasteFromClipboard()}
+              aria-label="Paste from clipboard"
+              data-testid="decode-paste-btn"
+            >
+              <ClipboardIcon size={13} />
+              <span>{isPasting ? 'Pasting…' : 'Paste'}</span>
+            </button>
             {hasInput && (
               <button type="button" className="btn btn--ghost btn--sm" onClick={handleClear}>
                 <TrashIcon size={13} />
@@ -547,6 +621,40 @@ export function TextToFileWorkspace({ onToast }: TextToFileWorkspaceProps) {
           placeholder="Paste a FILEBRIDGE/ENC/1 encrypted package, FILEBRIDGE/1 package, raw Base64, Base64URL, or Data URI here…"
           value={loadedFile ? loadedPreview : pastedText}
           readOnly={loadedFile !== null}
+          onPaste={(e) => {
+            const text = e.clipboardData?.getData('text/plain') ?? '';
+            if (text.length === 0) return;
+
+            if (containsTruncatedPreviewNotice(text)) {
+              e.preventDefault();
+              setLoadedFile(null);
+              setLoadedSample('');
+              setLoadedPreview('');
+              setPastedText(text);
+              setError(TRUNCATED_PREVIEW_ERROR_MESSAGE);
+              onToast('error', TRUNCATED_PREVIEW_ERROR_MESSAGE);
+              return;
+            }
+
+            if (text.length > PASTE_AS_FILE_THRESHOLD_BYTES) {
+              e.preventDefault();
+              const pastedFile = new File([text], 'clipboard-paste.txt', {
+                type: 'text/plain;charset=utf-8',
+              });
+              void handleLoadTextFile(pastedFile, allowExtendedSize, 'clipboard');
+              return;
+            }
+
+            if (loadedFile !== null) {
+              e.preventDefault();
+              setLoadedFile(null);
+              setLoadedSample('');
+              setLoadedPreview('');
+              setPastedText(text);
+              setError(null);
+              setResult(null);
+            }
+          }}
           onCopy={(e) => {
             if (loadedFile && loadedFile.size > 16 * 1024) {
               e.preventDefault();

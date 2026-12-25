@@ -9,7 +9,9 @@ export const EXTENDED_MAX_ZIP_UNCOMPRESSED_BYTES = EXTENDED_MAX_FILE_SIZE_BYTES;
 export const LARGE_FILE_WARNING_BYTES = 50 * 1024 * 1024; // 50 MiB soft warning threshold
 export const TEXT_PREVIEW_LIMIT_CHARS = 200_000; // 200K chars preview cap in editor
 export const TEXT_INPUT_PREVIEW_LIMIT_BYTES = 256 * 1024; // 256 KiB preview cap for loaded .txt files
-export const CLIPBOARD_SOFT_LIMIT_BYTES = 10 * 1024 * 1024; // 10 MiB clipboard copy cap
+export const CLIPBOARD_SOFT_LIMIT_BYTES = 500 * 1024 * 1024; // 500 MiB Blob ClipboardItem limit (~370 MiB binary)
+export const CLIPBOARD_LEGACY_FALLBACK_LIMIT_BYTES = 10 * 1024 * 1024; // 10 MiB cap for legacy execCommand fallback
+export const PASTE_AS_FILE_THRESHOLD_BYTES = 64 * 1024; // 64 KiB threshold to stream pasted text as a File
 
 // 57 * 27648 = 1,575,936 bytes: exact multiple of 3 (no mid-stream '=' padding)
 // AND exact multiple of 57 (every chunk produces complete 76-char Base64 lines).

@@ -84,6 +84,7 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
   const [progress, setProgress] = useState<ProgressUpdate | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<EncodeResult | null>(null);
+  const [isCopying, setIsCopying] = useState(false);
   const [copiedTarget, setCopiedTarget] = useState<'output' | 'hash' | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -327,17 +328,23 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
   };
 
   const handleCopyOutput = async () => {
-    if (!result) return;
+    if (!result || isCopying) return;
+    setIsCopying(true);
     try {
       await copyBlobToClipboard(result.blob);
       flashCopied('output');
-      onToast('success', 'Encoded text copied to clipboard.');
+      onToast(
+        'success',
+        `Copied full ${formatBytes(result.outputSizeBytes)} encoded text to clipboard.`,
+      );
     } catch (err) {
       const message =
         err instanceof FileBridgeError
           ? err.message
           : 'Failed to copy text to clipboard. Use Download .txt instead.';
       onToast('error', message);
+    } finally {
+      setIsCopying(false);
     }
   };
 
@@ -381,6 +388,7 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
     setResult(null);
     setError(null);
     setProgress(null);
+    setIsCopying(false);
     setCopiedTarget(null);
     setXorKey('');
     setPassword('');
@@ -1033,9 +1041,10 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
               <div className="callout callout--info" role="note">
                 <InfoIcon size={17} />
                 <div>
-                  Showing a partial preview to keep your browser fast. Click <strong>Copy</strong> or{' '}
-                  <strong>{result.isEncrypted ? 'Download Encrypted .txt' : 'Download .txt'}</strong> for the full{' '}
-                  <strong>{formatBytes(result.outputSizeBytes)}</strong> output.
+                  Showing a partial preview to keep your browser fast. Click <strong>Copy</strong> to copy the full{' '}
+                  <strong>{formatBytes(result.outputSizeBytes)}</strong> text (or{' '}
+                  <strong>{result.isEncrypted ? 'Download Encrypted .txt' : 'Download .txt'}</strong>), then use{' '}
+                  <strong>Paste</strong> or <code>Ctrl+V</code> on the <strong>Text → File</strong> tab.
                 </div>
               </div>
             )
@@ -1066,11 +1075,14 @@ export function FileToTextWorkspace({ onToast }: FileToTextWorkspaceProps) {
                   <button
                     type="button"
                     className="btn btn--secondary btn--sm"
+                    disabled={isCopying}
                     onClick={() => void handleCopyOutput()}
                     title="Copy full encoded output"
                   >
                     {copiedTarget === 'output' ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
-                    <span>{copiedTarget === 'output' ? 'Copied' : 'Copy'}</span>
+                    <span>
+                      {isCopying ? 'Copying…' : copiedTarget === 'output' ? 'Copied' : 'Copy'}
+                    </span>
                   </button>
                   <button
                     type="button"
